@@ -48,13 +48,16 @@ export class AuthDomainException {
     });
   }
 
-  /** 거래 PIN 불일치 (연속 실패 카운트 증가 후) */
-  static pinIncorrect(remainingAttempts?: number): UnauthorizedException {
+  /**
+   * 거래 PIN 불일치 (연속 실패 카운트 증가 후).
+   * 세션은 유효하므로 401이 아니라 400 — 클라이언트가 로그아웃으로 오인하지 않게 한다.
+   */
+  static pinIncorrect(remainingAttempts?: number): BadRequestException {
     const hint =
       typeof remainingAttempts === 'number' && remainingAttempts >= 0
         ? ` (남은 횟수 ${remainingAttempts}회)`
         : '';
-    return new UnauthorizedException({
+    return new BadRequestException({
       code: 'PIN_INCORRECT',
       message: `거래 PIN이 올바르지 않아요.${hint}`,
     });
