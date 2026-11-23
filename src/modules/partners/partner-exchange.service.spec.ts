@@ -16,6 +16,7 @@ import { PartnerFeeAccrualStatus } from './domain/enums/partner-fee-accrual-stat
 import { PartnerFeeTarget } from './domain/enums/partner-fee-target.enum';
 import { PartnerStatus } from './domain/enums/partner-status.enum';
 import { UserPartnerLinkStatus } from './domain/enums/user-partner-link-status.enum';
+import { PartnerPaymentIntentStatus } from './domain/enums/partner-payment-intent-status.enum';
 import { PartnerAssetEntity } from './infrastructure/entities/partner-asset.entity';
 import { PartnerExchangeJobStatus } from './domain/enums/partner-exchange-job-status.enum';
 import { PartnerExchangeJobType } from './domain/enums/partner-exchange-job-type.enum';
@@ -24,6 +25,7 @@ import { PartnerExchangeEntity } from './infrastructure/entities/partner-exchang
 import { PartnerExchangeJobEntity } from './infrastructure/entities/partner-exchange-job.entity';
 import { PartnerFeeAccrualEntity } from './infrastructure/entities/partner-fee-accrual.entity';
 import { PartnerFeePolicyEntity } from './infrastructure/entities/partner-fee-policy.entity';
+import { PartnerPaymentIntentEntity } from './infrastructure/entities/partner-payment-intent.entity';
 import { PartnerEntity } from './infrastructure/entities/partner.entity';
 import { UserPartnerLinkEntity } from './infrastructure/entities/user-partner-link.entity';
 import { PartnerCoinService } from './partner-coin.service';
@@ -61,6 +63,7 @@ describe('PartnerExchangeService flow', () => {
   let assets: Map<string, PartnerAssetEntity>;
   let links: Map<string, UserPartnerLinkEntity>;
   let exchanges: Map<string, PartnerExchangeEntity>;
+  let intents: Map<string, PartnerPaymentIntentEntity>;
   let accruals: PartnerFeeAccrualEntity[];
   let feePolicy: PartnerFeePolicyEntity;
 
@@ -130,35 +133,41 @@ describe('PartnerExchangeService flow', () => {
         return item;
       },
       findOne: async (options: {
-        where?: Record<string, unknown>;
+        where?: Record<string, unknown> | Record<string, unknown>[];
         order?: unknown;
         lock?: unknown;
         relations?: unknown;
       }) => {
         const where = options.where ?? {};
+        const matchers = Array.isArray(where) ? where : [where];
         const values = Array.isArray(store)
           ? store
           : Array.from(store.values());
         return (
           values.find((row) =>
-            Object.entries(where).every(
-              ([k, v]) => (row as Record<string, unknown>)[k] === v,
+            matchers.some((clause) =>
+              Object.entries(clause).every(
+                ([k, v]) => (row as Record<string, unknown>)[k] === v,
+              ),
             ),
           ) ?? null
         );
       },
       find: async (options: {
-        where?: Record<string, unknown>;
+        where?: Record<string, unknown> | Record<string, unknown>[];
         order?: unknown;
         relations?: unknown;
       }) => {
         const where = options.where ?? {};
+        const matchers = Array.isArray(where) ? where : [where];
         const values = Array.isArray(store)
           ? store
           : Array.from(store.values());
         return values.filter((row) =>
-          Object.entries(where).every(
-            ([k, v]) => (row as Record<string, unknown>)[k] === v,
+          matchers.some((clause) =>
+            Object.entries(clause).every(
+              ([k, v]) => (row as Record<string, unknown>)[k] === v,
+            ),
           ),
         );
       },
@@ -170,6 +179,7 @@ describe('PartnerExchangeService flow', () => {
     assets = new Map();
     links = new Map();
     exchanges = new Map();
+    intents = new Map();
     accruals = [];
     exchangeLots = [];
     exchangeJobs = [];
@@ -346,6 +356,10 @@ describe('PartnerExchangeService flow', () => {
         {
           provide: getRepositoryToken(UserPartnerLinkEntity),
           useValue: makeRepo(links),
+        },
+        {
+          provide: getRepositoryToken(PartnerPaymentIntentEntity),
+          useValue: makeRepo(intents),
         },
       ],
     }).compile();
@@ -682,6 +696,61 @@ describe('PartnerExchangeService flow', () => {
       const revoked = await service.unlinkForUser(userId, linkId);
       expect(revoked.status).toBe(UserPartnerLinkStatus.UNLINKED);
       expect(await service.listLinksForUser(userId)).toEqual([]);
+    });
+
+    it('B2: PAYMENT_PROCESSING Intent가 있으면 연결 해제를 거절한다', async () => {
+      intents.set('intent-1', {
+        id: 'intent-1',
+        partnerId,
+        authorizedUserId: userId,
+        status: PartnerPaymentIntentStatus.PAYMENT_PROCESSING,
+      } as PartnerPaymentIntentEntity);
+
+      await expect(service.unlinkForUser(userId, linkId)).rejects.toMatchObject(
+        {
+          response: { code: 'PARTNER_LINK_REVOKE_BLOCKED_IN_FLIGHT' },
+        },
+      );
+      expect(links.get(linkId)?.status).toBe(UserPartnerLinkStatus.ACTIVE);
+    });
+
+    it('B2: 진행 중 Exchange가 있으면 연결 해제를 거절한다', async () => {
+      exchanges.set('ex-inflight', {
+        id: 'ex-inflight',
+        partnerId,
+        userId,
+        status: PartnerExchangeStatus.PARTNER_PROCESSING,
+      } as PartnerExchangeEntity);
+
+      await expect(service.unlinkForUser(userId, linkId)).rejects.toMatchObject(
+        {
+          response: { code: 'PARTNER_LINK_REVOKE_BLOCKED_IN_FLIGHT' },
+        },
+      );
+      expect(links.get(linkId)?.status).toBe(UserPartnerLinkStatus.ACTIVE);
+    });
+
+    it('B2: 완료 Exchange가 많아도 진행 중 건을 놓치지 않는다', async () => {
+      for (let i = 0; i < 60; i += 1) {
+        exchanges.set(`ex-done-${i}`, {
+          id: `ex-done-${i}`,
+          partnerId,
+          userId,
+          status: PartnerExchangeStatus.COMPLETED,
+        } as PartnerExchangeEntity);
+      }
+      exchanges.set('ex-locked', {
+        id: 'ex-locked',
+        partnerId,
+        userId,
+        status: PartnerExchangeStatus.ASSET_LOCKED,
+      } as PartnerExchangeEntity);
+
+      await expect(service.unlinkForUser(userId, linkId)).rejects.toMatchObject(
+        {
+          response: { code: 'PARTNER_LINK_REVOKE_BLOCKED_IN_FLIGHT' },
+        },
+      );
     });
 
     it('Partner: partnerUserKey로 ACTIVE|NONE 연결 상태를 조회한다', async () => {

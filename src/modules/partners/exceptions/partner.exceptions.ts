@@ -252,6 +252,15 @@ export class PartnerDomainException {
     });
   }
 
+  /** 진행 중 Intent/Exchange가 있을 때 사용자 연결 해제 거절 (§5.4) */
+  static linkRevokeBlockedInFlight(): ConflictException {
+    return new ConflictException({
+      code: 'PARTNER_LINK_REVOKE_BLOCKED_IN_FLIGHT',
+      message:
+        '진행 중인 충전·전환이 있어요. 결과가 나온 뒤 연결을 해제해 주세요.',
+    });
+  }
+
   static linkSessionNotFound(): NotFoundException {
     return new NotFoundException({
       code: 'PARTNER_LINK_SESSION_NOT_FOUND',

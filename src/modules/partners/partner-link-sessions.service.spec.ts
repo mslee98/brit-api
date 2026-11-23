@@ -12,9 +12,11 @@ import { PartnerAssetEntity } from './infrastructure/entities/partner-asset.enti
 import { PartnerClientOriginEntity } from './infrastructure/entities/partner-client-origin.entity';
 import { PartnerExchangeEntity } from './infrastructure/entities/partner-exchange.entity';
 import { PartnerLinkSessionEntity } from './infrastructure/entities/partner-link-session.entity';
+import { PartnerPaymentIntentEntity } from './infrastructure/entities/partner-payment-intent.entity';
 import { PartnerEntity } from './infrastructure/entities/partner.entity';
 import { UserPartnerLinkEntity } from './infrastructure/entities/user-partner-link.entity';
 import { PartnerCoinService } from './partner-coin.service';
+import { PartnerExchangeJobsService } from './partner-exchange-jobs.service';
 import { PartnerExchangeService } from './partner-exchange.service';
 import { PartnerFeePoliciesService } from './partner-fee-policies.service';
 import { NotificationService } from '../notifications/notification.service';
@@ -139,6 +141,10 @@ describe('PartnerLinkSessionsService', () => {
         { provide: getRepositoryToken(PartnerAssetEntity), useValue: {} },
         { provide: getRepositoryToken(PartnerExchangeEntity), useValue: {} },
         {
+          provide: getRepositoryToken(PartnerPaymentIntentEntity),
+          useValue: { findOne: jest.fn().mockResolvedValue(null), find: jest.fn().mockResolvedValue([]) },
+        },
+        {
           provide: UserService,
           useValue: {
             findById: jest.fn().mockImplementation(async (id: string) => ({
@@ -150,6 +156,7 @@ describe('PartnerLinkSessionsService', () => {
         { provide: CoinService, useValue: {} },
         { provide: PartnerCoinService, useValue: {} },
         { provide: PartnerFeePoliciesService, useValue: {} },
+        { provide: PartnerExchangeJobsService, useValue: {} },
         { provide: DataSource, useValue: {} },
         {
           provide: ConfigService,

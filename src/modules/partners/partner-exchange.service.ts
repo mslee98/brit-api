@@ -13,6 +13,7 @@ import { PartnerExchangeStatus } from './domain/enums/partner-exchange-status.en
 import { PartnerExchangeType } from './domain/enums/partner-exchange-type.enum';
 import { PartnerFeeAccrualStatus } from './domain/enums/partner-fee-accrual-status.enum';
 import { PartnerFeeTarget } from './domain/enums/partner-fee-target.enum';
+import { PartnerPaymentIntentStatus } from './domain/enums/partner-payment-intent-status.enum';
 import { PartnerStatus } from './domain/enums/partner-status.enum';
 import { UserPartnerLinkStatus } from './domain/enums/user-partner-link-status.enum';
 import {
@@ -27,6 +28,7 @@ import { PartnerExchangeCoinLotEntity } from './infrastructure/entities/partner-
 import { PartnerExchangeEntity } from './infrastructure/entities/partner-exchange.entity';
 import { PartnerFeeAccrualEntity } from './infrastructure/entities/partner-fee-accrual.entity';
 import { PartnerFeePolicyEntity } from './infrastructure/entities/partner-fee-policy.entity';
+import { PartnerPaymentIntentEntity } from './infrastructure/entities/partner-payment-intent.entity';
 import { PartnerEntity } from './infrastructure/entities/partner.entity';
 import { UserPartnerLinkEntity } from './infrastructure/entities/user-partner-link.entity';
 import { PartnerCoinService } from './partner-coin.service';
@@ -58,6 +60,8 @@ export class PartnerExchangeService {
     private readonly exchangeRepository: Repository<PartnerExchangeEntity>,
     @InjectRepository(UserPartnerLinkEntity)
     private readonly linkRepository: Repository<UserPartnerLinkEntity>,
+    @InjectRepository(PartnerPaymentIntentEntity)
+    private readonly intentRepository: Repository<PartnerPaymentIntentEntity>,
     private readonly userService: UserService,
     private readonly coinService: CoinService,
     private readonly partnerCoinService: PartnerCoinService,
@@ -251,6 +255,7 @@ export class PartnerExchangeService {
     if (!link) {
       throw PartnerDomainException.linkNotFound();
     }
+    await this.assertNoInFlightForLink(userId, link.partnerId);
     const saved = await this.markUnlinked(link);
     return {
       linkId: saved.id,
@@ -261,6 +266,50 @@ export class PartnerExchangeService {
       status: saved.status,
       linkedAt: saved.linkedAt.toISOString(),
     };
+  }
+
+  /**
+   * 진행 중 Intent/Exchange가 있으면 사용자 연결 해제 거절 (§5.4).
+   * Admin unlinkUser는 운영 예외용으로 이 가드를 두지 않는다.
+   */
+  private async assertNoInFlightForLink(
+    userId: string,
+    partnerId: string,
+  ): Promise<void> {
+    const processingIntent = await this.intentRepository.findOne({
+      where: {
+        partnerId,
+        authorizedUserId: userId,
+        status: PartnerPaymentIntentStatus.PAYMENT_PROCESSING,
+      },
+    });
+    if (processingIntent) {
+      throw PartnerDomainException.linkRevokeBlockedInFlight();
+    }
+
+    // status별 OR — 완료 건이 많아도 진행 중을 놓치지 않음 (take 제한 금지)
+    const inFlightExchange = await this.exchangeRepository.findOne({
+      where: [
+        {
+          userId,
+          partnerId,
+          status: PartnerExchangeStatus.ASSET_LOCKED,
+        },
+        {
+          userId,
+          partnerId,
+          status: PartnerExchangeStatus.PARTNER_PROCESSING,
+        },
+        {
+          userId,
+          partnerId,
+          status: PartnerExchangeStatus.RECONCILIATION_REQUIRED,
+        },
+      ],
+    });
+    if (inFlightExchange) {
+      throw PartnerDomainException.linkRevokeBlockedInFlight();
+    }
   }
 
   private async markUnlinked(
