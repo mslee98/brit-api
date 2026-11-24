@@ -1,11 +1,14 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'crypto';
-import { DataSource, EntityManager, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Repository } from 'typeorm';
 
 import { CoinLedgerEntryType } from '../coins/domain/enums/coin-ledger-entry-type.enum';
+import { CoinSourceType } from '../coins/domain/enums/coin-source-type.enum';
 import { CoinService } from '../coins/coin.service';
 import { PartnerCoinLedgerEntryType } from './domain/enums/partner-coin-ledger-entry-type.enum';
+import { PartnerExchangeAttemptResult } from './domain/enums/partner-exchange-attempt-result.enum';
+import { PartnerExchangeAttemptType } from './domain/enums/partner-exchange-attempt-type.enum';
 import { PartnerExchangeEventType } from './domain/enums/partner-exchange-event-type.enum';
 import { PartnerExchangeStatus } from './domain/enums/partner-exchange-status.enum';
 import { PartnerExchangeType } from './domain/enums/partner-exchange-type.enum';
@@ -14,6 +17,8 @@ import { PartnerFeeAccrualStatus } from './domain/enums/partner-fee-accrual-stat
 import { PartnerFeeTarget } from './domain/enums/partner-fee-target.enum';
 import { PartnerPaymentIntentStatus } from './domain/enums/partner-payment-intent-status.enum';
 import { PartnerDomainException } from './exceptions/partner.exceptions';
+import { PartnerCoinLedgerEntryEntity } from './infrastructure/entities/partner-coin-ledger-entry.entity';
+import { PartnerExchangeAttemptEntity } from './infrastructure/entities/partner-exchange-attempt.entity';
 import { PartnerExchangeCoinLotEntity } from './infrastructure/entities/partner-exchange-coin-lot.entity';
 import { PartnerExchangeEventEntity } from './infrastructure/entities/partner-exchange-event.entity';
 import { PartnerExchangeEntity } from './infrastructure/entities/partner-exchange.entity';
@@ -36,8 +41,9 @@ export type ChargeSettlementResult = {
 };
 
 /**
- * B4-3: 외부 결과 확정 후 MS/업체/수수료/Intent를 한 트랜잭션에 닫는다.
- * Operations HTTP는 하지 않는다. B4-5: 이벤트와 Webhook Delivery를 같은 TX에 넣는다.
+ * B4-3 / B5-3: 외부 결과 확정 후 자산·수수료·Intent를 한 트랜잭션에 닫는다.
+ * CHARGE는 MS lot 소비, REDEEM은 업체 여력 예약 소비(+사용자 MS credit).
+ * Operations HTTP는 하지 않는다. 이벤트와 Webhook Delivery를 같은 TX에 넣는다.
  */
 @Injectable()
 export class PartnerChargeSettlementService {
@@ -260,7 +266,7 @@ export class PartnerChargeSettlementService {
   }
 
   /**
-   * 외부 결과가 최종이면 commit/abort. 그 외는 null.
+   * 외부 결과가 최종이면 exchangeType별 commit/abort. 그 외는 null.
    */
   async settleIfTerminal(
     exchangeId: string,
@@ -274,12 +280,213 @@ export class PartnerChargeSettlementService {
     if (
       exchange.externalResultStatus === PartnerExternalResultStatus.SUCCEEDED
     ) {
-      return this.commit(exchangeId);
+      return exchange.exchangeType === PartnerExchangeType.REDEEM
+        ? this.commitRedeem(exchangeId)
+        : this.commit(exchangeId);
     }
     if (exchange.externalResultStatus === PartnerExternalResultStatus.FAILED) {
-      return this.abort(exchangeId);
+      return exchange.exchangeType === PartnerExchangeType.REDEEM
+        ? this.abortRedeem(exchangeId)
+        : this.abort(exchangeId);
     }
     return null;
+  }
+
+  /** B5-3: DEBIT SUCCEEDED → 예약 소진 + 사용자 MS credit + fee + COMPLETED */
+  async commitRedeem(exchangeId: string): Promise<ChargeSettlementResult> {
+    return this.dataSource.transaction(async (manager) => {
+      const exchange = await this.lockExchange(manager, exchangeId);
+
+      if (exchange.status === PartnerExchangeStatus.COMPLETED) {
+        await this.ensureWebhookForExistingEvent(
+          manager,
+          exchange,
+          PartnerExchangeEventType.MERCHANT_PAYMENT_COMPLETED,
+        );
+        return this.toResult(manager, exchange, true);
+      }
+      if (exchange.status === PartnerExchangeStatus.FAILED_CONFIRMED) {
+        throw PartnerDomainException.settlementConflict();
+      }
+      if (exchange.exchangeType !== PartnerExchangeType.REDEEM) {
+        throw PartnerDomainException.settlementNotRedeem();
+      }
+      if (
+        exchange.externalResultStatus !== PartnerExternalResultStatus.SUCCEEDED
+      ) {
+        throw PartnerDomainException.settlementNotReady(
+          exchange.externalResultStatus,
+        );
+      }
+      if (
+        exchange.status !== PartnerExchangeStatus.PARTNER_PROCESSING &&
+        exchange.status !== PartnerExchangeStatus.ASSET_LOCKED &&
+        exchange.status !== PartnerExchangeStatus.RECONCILIATION_REQUIRED
+      ) {
+        throw PartnerDomainException.settlementConflict();
+      }
+      if (!exchange.partnerTransactionId) {
+        throw PartnerDomainException.settlementEvidenceMissing();
+      }
+
+      const evidenceOk = await this.assertRedeemDebitEvidence(
+        manager,
+        exchange,
+      );
+      if (!evidenceOk) {
+        return this.markReconciliationRequired(manager, exchange);
+      }
+
+      const reserveOk = await this.assertRedeemReserveOwned(manager, exchange);
+      if (!reserveOk) {
+        return this.markReconciliationRequired(manager, exchange);
+      }
+
+      // 스냅샷 없으면 자산 이동 전에 실패 (최신 정책 fallback 금지)
+      await this.assertRedeemFeeSnapshot(manager, exchange);
+
+      const txId = randomUUID();
+      await this.partnerCoinService.consumeReserve(manager, {
+        partnerId: exchange.partnerId,
+        amount: exchange.amount,
+        entryType: PartnerCoinLedgerEntryType.REDEEM_RESERVE_CONSUME,
+        referenceType: EXCHANGE_REF,
+        referenceId: exchange.id,
+        description: `REDEEM consume ${exchange.exchangeNumber}`,
+        transactionId: txId,
+        sequenceNo: 1,
+      });
+
+      await this.coinService.creditSellable(manager, {
+        userId: exchange.userId,
+        amount: exchange.amount,
+        sourceType: CoinSourceType.PARTNER_REDEEM,
+        sourceId: exchange.id,
+        entryType: CoinLedgerEntryType.PARTNER_REDEEM_CREDIT,
+        referenceType: EXCHANGE_REF,
+        referenceId: exchange.id,
+        description: `Partner REDEEM settle ${exchange.exchangeNumber}`,
+        isSellable: true,
+        transactionId: txId,
+        sequenceNo: 2,
+      });
+
+      await this.accrueFee(manager, exchange);
+
+      const now = new Date();
+      exchange.status = PartnerExchangeStatus.COMPLETED;
+      exchange.completedAt = now;
+      await manager.getRepository(PartnerExchangeEntity).save(exchange);
+
+      const intent = await this.completeIntent(manager, exchange, now);
+
+      const event = await this.recordEvent(manager, exchange, {
+        eventType: PartnerExchangeEventType.MERCHANT_PAYMENT_COMPLETED,
+        payload: {
+          amount: exchange.amount,
+          partnerTransactionId: exchange.partnerTransactionId,
+          intentId: intent?.id ?? null,
+        },
+      });
+      if (event) {
+        await this.webhookDeliveriesService.enqueueForEventInTransaction(
+          manager,
+          event,
+          exchange,
+        );
+      }
+
+      return {
+        exchangeId: exchange.id,
+        status: exchange.status,
+        externalResultStatus: exchange.externalResultStatus,
+        intentStatus: intent?.status ?? null,
+        alreadySettled: false,
+      };
+    });
+  }
+
+  /** B5-3: DEBIT FAILED 확정 → 예약 해제 + FAILED */
+  async abortRedeem(exchangeId: string): Promise<ChargeSettlementResult> {
+    return this.dataSource.transaction(async (manager) => {
+      const exchange = await this.lockExchange(manager, exchangeId);
+
+      if (exchange.status === PartnerExchangeStatus.FAILED_CONFIRMED) {
+        await this.ensureWebhookForExistingEvent(
+          manager,
+          exchange,
+          PartnerExchangeEventType.MERCHANT_PAYMENT_FAILED,
+        );
+        return this.toResult(manager, exchange, true);
+      }
+      if (exchange.status === PartnerExchangeStatus.COMPLETED) {
+        throw PartnerDomainException.settlementConflict();
+      }
+      if (exchange.exchangeType !== PartnerExchangeType.REDEEM) {
+        throw PartnerDomainException.settlementNotRedeem();
+      }
+      if (
+        exchange.externalResultStatus !== PartnerExternalResultStatus.FAILED
+      ) {
+        throw PartnerDomainException.settlementNotReady(
+          exchange.externalResultStatus,
+        );
+      }
+      if (
+        exchange.status !== PartnerExchangeStatus.PARTNER_PROCESSING &&
+        exchange.status !== PartnerExchangeStatus.ASSET_LOCKED &&
+        exchange.status !== PartnerExchangeStatus.RECONCILIATION_REQUIRED
+      ) {
+        throw PartnerDomainException.settlementConflict();
+      }
+
+      const reserveOk = await this.assertRedeemReserveOwned(manager, exchange);
+      if (!reserveOk) {
+        return this.markReconciliationRequired(manager, exchange);
+      }
+
+      await this.partnerCoinService.releaseReserve(manager, {
+        partnerId: exchange.partnerId,
+        amount: exchange.amount,
+        entryType: PartnerCoinLedgerEntryType.REDEEM_RESERVE_RELEASE,
+        referenceType: EXCHANGE_REF,
+        referenceId: exchange.id,
+        description: `REDEEM release ${exchange.exchangeNumber}`,
+      });
+
+      const now = new Date();
+      exchange.status = PartnerExchangeStatus.FAILED_CONFIRMED;
+      exchange.failedAt = now;
+      exchange.failureCode = 'PARTNER_DEBIT_FAILED';
+      exchange.failureMessage = '업체 포인트 차감이 최종 실패했어요.';
+      await manager.getRepository(PartnerExchangeEntity).save(exchange);
+
+      const intent = await this.failIntent(manager, exchange, now);
+
+      const event = await this.recordEvent(manager, exchange, {
+        eventType: PartnerExchangeEventType.MERCHANT_PAYMENT_FAILED,
+        payload: {
+          amount: exchange.amount,
+          failureCode: exchange.failureCode,
+          intentId: intent?.id ?? null,
+        },
+      });
+      if (event) {
+        await this.webhookDeliveriesService.enqueueForEventInTransaction(
+          manager,
+          event,
+          exchange,
+        );
+      }
+
+      return {
+        exchangeId: exchange.id,
+        status: exchange.status,
+        externalResultStatus: exchange.externalResultStatus,
+        intentStatus: intent?.status ?? null,
+        alreadySettled: false,
+      };
+    });
   }
 
   private async lockExchange(
@@ -355,13 +562,19 @@ export class PartnerChargeSettlementService {
       where: { partnerExchangeId: exchange.id },
     });
 
+    const isRedeem = exchange.exchangeType === PartnerExchangeType.REDEEM;
+    // REDEEM: Intent create 스냅샷 필수 — 최신 정책 재조회 금지
+    if (isRedeem && (intent?.feePolicyId == null || intent.feeAmount == null)) {
+      throw PartnerDomainException.feeSnapshotMissing();
+    }
+
     let policy: PartnerFeePolicyEntity | null = null;
     if (intent?.feePolicyId) {
       policy = await manager.getRepository(PartnerFeePolicyEntity).findOne({
         where: { id: intent.feePolicyId },
       });
     }
-    if (!policy) {
+    if (!policy && !isRedeem) {
       policy =
         await this.partnerFeePoliciesService.findApplicableActivePolicy(
           exchange.partnerId,
@@ -392,7 +605,7 @@ export class PartnerChargeSettlementService {
         partnerId: exchange.partnerId,
         partnerExchangeId: exchange.id,
         feePolicyId: policy.id,
-        exchangeType: PartnerExchangeType.CHARGE,
+        exchangeType: exchange.exchangeType,
         grossAmount: exchange.amount,
         feeRateBps: policy.feeRateBps,
         fixedFeeAmount: policy.fixedFeeAmount,
@@ -403,6 +616,111 @@ export class PartnerChargeSettlementService {
         accruedAt: new Date(),
       }),
     );
+  }
+
+  /**
+   * 이 Exchange가 확보한 REDEEM_RESERVE ledger가 있고 아직 consume/release되지 않았는지.
+   * 총 locked만 보면 다른 Exchange 예약을 훔칠 수 있다.
+   */
+  private async assertRedeemReserveOwned(
+    manager: EntityManager,
+    exchange: PartnerExchangeEntity,
+  ): Promise<boolean> {
+    const repo = manager.getRepository(PartnerCoinLedgerEntryEntity);
+    const reserve = await repo.findOne({
+      where: {
+        partnerId: exchange.partnerId,
+        referenceType: EXCHANGE_REF,
+        referenceId: exchange.id,
+        entryType: PartnerCoinLedgerEntryType.REDEEM_RESERVE,
+      },
+    });
+    if (!reserve || BigInt(reserve.lockedDelta) !== BigInt(exchange.amount)) {
+      this.logger.error(
+        `REDEEM reserve missing/mismatch exchange=${exchange.id} lockedDelta=${reserve?.lockedDelta ?? 'null'} amount=${exchange.amount}`,
+      );
+      return false;
+    }
+
+    const closed = await repo.findOne({
+      where: {
+        partnerId: exchange.partnerId,
+        referenceType: EXCHANGE_REF,
+        referenceId: exchange.id,
+        entryType: In([
+          PartnerCoinLedgerEntryType.REDEEM_RESERVE_CONSUME,
+          PartnerCoinLedgerEntryType.REDEEM_RESERVE_RELEASE,
+        ]),
+      },
+    });
+    if (closed) {
+      this.logger.error(
+        `REDEEM reserve already closed exchange=${exchange.id} entryType=${closed.entryType}`,
+      );
+      return false;
+    }
+    return true;
+  }
+
+  /** 저장된 DEBIT Attempt가 Exchange의 partnerTransactionId·SUCCEEDED와 일치하는지 */
+  private async assertRedeemDebitEvidence(
+    manager: EntityManager,
+    exchange: PartnerExchangeEntity,
+  ): Promise<boolean> {
+    const attempts = await manager
+      .getRepository(PartnerExchangeAttemptEntity)
+      .find({
+        where: {
+          partnerExchangeId: exchange.id,
+          attemptType: In([
+            PartnerExchangeAttemptType.DEBIT,
+            PartnerExchangeAttemptType.STATUS,
+          ]),
+        },
+        order: { attemptNo: 'ASC' },
+      });
+
+    const matched = attempts.some(
+      (row) =>
+        row.partnerTransactionId === exchange.partnerTransactionId &&
+        (row.result === PartnerExchangeAttemptResult.SUCCEEDED ||
+          row.partnerStatus === PartnerExternalResultStatus.SUCCEEDED),
+    );
+    if (!matched) {
+      this.logger.error(
+        `REDEEM debit evidence mismatch exchange=${exchange.id} partnerTx=${exchange.partnerTransactionId}`,
+      );
+    }
+    return matched;
+  }
+
+  private async markReconciliationRequired(
+    manager: EntityManager,
+    exchange: PartnerExchangeEntity,
+  ): Promise<ChargeSettlementResult> {
+    if (exchange.status !== PartnerExchangeStatus.RECONCILIATION_REQUIRED) {
+      exchange.status = PartnerExchangeStatus.RECONCILIATION_REQUIRED;
+      await manager.getRepository(PartnerExchangeEntity).save(exchange);
+    }
+    return this.toResult(manager, exchange, false);
+  }
+
+  private async assertRedeemFeeSnapshot(
+    manager: EntityManager,
+    exchange: PartnerExchangeEntity,
+  ): Promise<void> {
+    const intent = await manager.getRepository(PartnerPaymentIntentEntity).findOne({
+      where: { partnerExchangeId: exchange.id },
+    });
+    if (intent?.feePolicyId == null || intent.feeAmount == null) {
+      throw PartnerDomainException.feeSnapshotMissing();
+    }
+    const policy = await manager.getRepository(PartnerFeePolicyEntity).findOne({
+      where: { id: intent.feePolicyId },
+    });
+    if (!policy) {
+      throw PartnerDomainException.feePolicyMissing();
+    }
   }
 
   private async completeIntent(

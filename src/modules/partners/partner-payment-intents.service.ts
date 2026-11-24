@@ -6,6 +6,9 @@ import { Repository } from 'typeorm';
 import { CoinService } from '../coins/coin.service';
 import { UserStatus } from '../users/domain/enums/user-status.enum';
 import { UserService } from '../users/user.service';
+import { PartnerClientEnvironment } from './domain/enums/partner-client-environment.enum';
+import { PartnerClientScopeCode } from './domain/enums/partner-client-scope-code.enum';
+import { PartnerExchangeType } from './domain/enums/partner-exchange-type.enum';
 import { PartnerFeeTarget } from './domain/enums/partner-fee-target.enum';
 import { PartnerPaymentIntentStatus } from './domain/enums/partner-payment-intent-status.enum';
 import { PartnerStatus } from './domain/enums/partner-status.enum';
@@ -22,6 +25,8 @@ import {
 import { PartnerDomainException } from './exceptions/partner.exceptions';
 import { PartnerAssetEntity } from './infrastructure/entities/partner-asset.entity';
 import { PartnerClientOriginEntity } from './infrastructure/entities/partner-client-origin.entity';
+import { PartnerClientScopeEntity } from './infrastructure/entities/partner-client-scope.entity';
+import { PartnerClientEntity } from './infrastructure/entities/partner-client.entity';
 import { PartnerPaymentIntentEntity } from './infrastructure/entities/partner-payment-intent.entity';
 import { PartnerEntity } from './infrastructure/entities/partner.entity';
 import { UserPartnerLinkEntity } from './infrastructure/entities/user-partner-link.entity';
@@ -41,12 +46,16 @@ export class PartnerPaymentIntentsService {
     private readonly intentRepository: Repository<PartnerPaymentIntentEntity>,
     @InjectRepository(PartnerClientOriginEntity)
     private readonly originRepository: Repository<PartnerClientOriginEntity>,
+    @InjectRepository(PartnerClientScopeEntity)
+    private readonly scopeRepository: Repository<PartnerClientScopeEntity>,
     @InjectRepository(PartnerEntity)
     private readonly partnerRepository: Repository<PartnerEntity>,
     @InjectRepository(PartnerAssetEntity)
     private readonly assetRepository: Repository<PartnerAssetEntity>,
     @InjectRepository(UserPartnerLinkEntity)
     private readonly linkRepository: Repository<UserPartnerLinkEntity>,
+    @InjectRepository(PartnerClientEntity)
+    private readonly clientRepository: Repository<PartnerClientEntity>,
     private readonly partnerExchangeService: PartnerExchangeService,
     private readonly partnerFeePoliciesService: PartnerFeePoliciesService,
     private readonly userService: UserService,
@@ -60,6 +69,16 @@ export class PartnerPaymentIntentsService {
     dto: CreatePartnerPaymentIntentDto,
   ): Promise<PartnerPaymentIntentCreatedDto> {
     await this.requireActivePartner(partnerId);
+
+    const exchangeType = dto.exchangeType ?? PartnerExchangeType.CHARGE;
+    const requiredScope =
+      exchangeType === PartnerExchangeType.REDEEM
+        ? PartnerClientScopeCode.EXCHANGE_REDEEM
+        : PartnerClientScopeCode.EXCHANGE_CHARGE;
+    await this.requireClientScope(partnerClientId, requiredScope);
+    if (exchangeType === PartnerExchangeType.REDEEM) {
+      await this.assertRedeemStartEnabled(partnerClientId);
+    }
 
     const returnOrigin = normalizeOrigin(dto.returnOrigin);
     if (!returnOrigin) {
@@ -77,12 +96,20 @@ export class PartnerPaymentIntentsService {
     const externalOrderId = dto.externalOrderId.trim();
     const assetCode = dto.assetCode?.trim().toUpperCase() || null;
 
+    if (exchangeType === PartnerExchangeType.REDEEM && amount == null) {
+      throw PartnerDomainException.paymentIntentAmountRequired();
+    }
+
     await this.resolveAsset(partnerId, assetCode ?? undefined);
 
+    const feeTarget =
+      exchangeType === PartnerExchangeType.REDEEM
+        ? PartnerFeeTarget.REDEEM
+        : PartnerFeeTarget.CHARGE;
     const feePolicy =
       await this.partnerFeePoliciesService.findApplicableActivePolicy(
         partnerId,
-        PartnerFeeTarget.CHARGE,
+        feeTarget,
       );
     if (!feePolicy) {
       throw PartnerDomainException.feePolicyMissing();
@@ -100,7 +127,7 @@ export class PartnerPaymentIntentsService {
         fixedFeeAmount: feePolicy.fixedFeeAmount,
         roundingRule: feePolicy.roundingRule,
       });
-      // 사용자 MS 차감은 amount. 수수료는 accrual 스냅샷.
+      // 사용자 MS 차감/지급 원금은 amount. 수수료는 accrual 스냅샷.
       feeAmount = totalFeeAmount;
       feePolicyId = feePolicy.id;
       totalDebit = amount;
@@ -112,6 +139,7 @@ export class PartnerPaymentIntentsService {
     });
     if (existing) {
       if (
+        existing.exchangeType !== exchangeType ||
         existing.partnerUserKey !== partnerUserKey ||
         (existing.amount ?? null) !== amount ||
         (existing.assetCode ?? null) !== assetCode
@@ -127,6 +155,7 @@ export class PartnerPaymentIntentsService {
         partnerId,
         partnerClientId,
         externalOrderId,
+        exchangeType,
         partnerUserKey,
         amount,
         feeAmount,
@@ -157,6 +186,11 @@ export class PartnerPaymentIntentsService {
     const intent = await this.requireIntent(intentId);
     await this.expireIfNeeded(intent);
     this.assertIntentCreatedForMutation(intent);
+
+    if (intent.exchangeType === PartnerExchangeType.REDEEM) {
+      // REDEEM 금액은 create 시 확정 — Embed에서 변경 불가
+      throw PartnerDomainException.paymentIntentAmountAlreadyLocked();
+    }
 
     const amount = dto.amount.trim();
     if (intent.amountLockedAt && intent.amount != null) {
@@ -276,6 +310,11 @@ export class PartnerPaymentIntentsService {
       },
     });
 
+    const isRedeem =
+      (intent.exchangeType ?? PartnerExchangeType.CHARGE) ===
+      PartnerExchangeType.REDEEM;
+    const verb = isRedeem ? '환전' : '충전';
+
     let canAuthorize = false;
     let blockReason: string | null = null;
     let nonSellableBalanceMs: string | null = null;
@@ -285,17 +324,19 @@ export class PartnerPaymentIntentsService {
       (intent.amount == null || intent.amountLockedAt == null);
 
     if (intent.status === PartnerPaymentIntentStatus.COMPLETED) {
-      blockReason = '이미 완료된 충전이에요.';
+      blockReason = `이미 완료된 ${verb}이에요.`;
     } else if (
       intent.status === PartnerPaymentIntentStatus.PAYMENT_PROCESSING
     ) {
-      blockReason = '포인트 지급 확인 중이에요.';
+      blockReason = isRedeem
+        ? '환전 결과를 확인하고 있어요.'
+        : '포인트 지급 확인 중이에요.';
     } else if (intent.status === PartnerPaymentIntentStatus.CANCELLED) {
-      blockReason = '취소된 충전 요청이에요.';
+      blockReason = `취소된 ${verb} 요청이에요.`;
     } else if (intent.status === PartnerPaymentIntentStatus.EXPIRED) {
-      blockReason = '충전 요청 시간이 지났어요.';
+      blockReason = `${verb} 요청 시간이 지났어요.`;
     } else if (intent.status === PartnerPaymentIntentStatus.FAILED) {
-      blockReason = intent.failureMessage ?? '충전에 실패했어요.';
+      blockReason = intent.failureMessage ?? `${verb}에 실패했어요.`;
     } else if (!link) {
       blockReason = '먼저 업체와 BRIT 계정을 연결해 주세요.';
     } else if (link.userId !== userId) {
@@ -304,7 +345,15 @@ export class PartnerPaymentIntentsService {
     } else {
       const user = await this.userService.findById(userId);
       if (!user || user.status !== UserStatus.ACTIVE) {
-        blockReason = 'ACTIVE 사용자만 충전할 수 있어요.';
+        blockReason = `ACTIVE 사용자만 ${verb}할 수 있어요.`;
+      } else if (
+        isRedeem &&
+        !(await this.isSandboxClient(intent.partnerClientId))
+      ) {
+        // 신규 REDEEM만 차단. PAYMENT_PROCESSING은 위 분기에서 복구 UX 유지.
+        canAuthorize = false;
+        blockReason =
+          '이 연동 환경에서는 환전을 아직 사용할 수 없어요. Sandbox에서 검증해 주세요.';
       } else {
         try {
           const wallet = await this.coinService.getWallet(userId);
@@ -314,13 +363,21 @@ export class PartnerPaymentIntentsService {
         }
 
         if (amountUnlocked) {
-          needsAmount = true;
-          canAuthorize = false;
-          // Embed 금액 선택 UI로 안내 — block 화면이 아님
-          blockReason = null;
+          if (isRedeem) {
+            // REDEEM 금액은 create 시 확정 — 금액 선택 UI로 보내지 않음
+            canAuthorize = false;
+            blockReason = '환전 금액이 확정되지 않았어요.';
+          } else {
+            needsAmount = true;
+            canAuthorize = false;
+            // Embed 금액 선택 UI로 안내 — block 화면이 아님
+            blockReason = null;
+          }
         } else if (intent.status === PartnerPaymentIntentStatus.CREATED) {
           canAuthorize = true;
+          // REDEEM은 사용자 MS 차감 없음 — nonSellable로 막지 않음
           if (
+            !isRedeem &&
             nonSellableBalanceMs != null &&
             intent.totalDebit != null &&
             BigInt(nonSellableBalanceMs) < BigInt(intent.totalDebit)
@@ -340,6 +397,7 @@ export class PartnerPaymentIntentsService {
 
     return {
       intentId: intent.id,
+      exchangeType: intent.exchangeType ?? PartnerExchangeType.CHARGE,
       partnerName: partner.name,
       partnerCode: partner.code,
       partnerUserKeyMasked: maskPartnerUserKey(intent.partnerUserKey),
@@ -379,6 +437,12 @@ export class PartnerPaymentIntentsService {
     if (intent.amount == null || intent.amountLockedAt == null) {
       throw PartnerDomainException.paymentIntentAmountRequired();
     }
+    if (
+      (intent.exchangeType ?? PartnerExchangeType.CHARGE) ===
+      PartnerExchangeType.REDEEM
+    ) {
+      await this.assertRedeemStartEnabled(intent.partnerClientId);
+    }
 
     const link = await this.linkRepository.findOne({
       where: {
@@ -407,18 +471,25 @@ export class PartnerPaymentIntentsService {
     await this.intentRepository.save(intent);
 
     try {
-      // B4-1 잠금 + B4-4 CREDIT Outbox 동일 커밋. 동기 CREDIT 없음 — Worker가 실행.
-      const exchange = await this.partnerExchangeService.beginChargeLock(
-        intent.partnerId,
-        intent.partnerClientId,
-        {
-          idempotencyKey: `intent:${intent.id}`,
-          partnerUserKey: intent.partnerUserKey,
-          amount: intent.amount,
-          assetCode: intent.assetCode ?? undefined,
-          partnerTransactionId: intent.externalOrderId,
-        },
-      );
+      const holdDto = {
+        idempotencyKey: `intent:${intent.id}`,
+        partnerUserKey: intent.partnerUserKey,
+        amount: intent.amount,
+        assetCode: intent.assetCode ?? undefined,
+        partnerTransactionId: intent.externalOrderId,
+      };
+      const exchange =
+        intent.exchangeType === PartnerExchangeType.REDEEM
+          ? await this.partnerExchangeService.beginRedeemHold(
+              intent.partnerId,
+              intent.partnerClientId,
+              holdDto,
+            )
+          : await this.partnerExchangeService.beginChargeLock(
+              intent.partnerId,
+              intent.partnerClientId,
+              holdDto,
+            );
 
       intent.status = PartnerPaymentIntentStatus.PAYMENT_PROCESSING;
       intent.partnerExchangeId = exchange.id;
@@ -565,6 +636,34 @@ export class PartnerPaymentIntentsService {
     return asset;
   }
 
+  private async requireClientScope(
+    partnerClientId: string,
+    scope: PartnerClientScopeCode,
+  ): Promise<void> {
+    const row = await this.scopeRepository.findOne({
+      where: { partnerClientId, scopeCode: scope },
+    });
+    if (!row) {
+      throw PartnerDomainException.clientScopeDenied(scope);
+    }
+  }
+
+  /** 신규 REDEEM 시작(create/authorize) — Sandbox만. 진행 중 복구는 Worker 경로. */
+  private async assertRedeemStartEnabled(
+    partnerClientId: string,
+  ): Promise<void> {
+    if (!(await this.isSandboxClient(partnerClientId))) {
+      throw PartnerDomainException.redeemNotEnabled();
+    }
+  }
+
+  private async isSandboxClient(partnerClientId: string): Promise<boolean> {
+    const client = await this.clientRepository.findOne({
+      where: { id: partnerClientId },
+    });
+    return client?.environment === PartnerClientEnvironment.SANDBOX;
+  }
+
   private toCreatedDto(
     intent: PartnerPaymentIntentEntity,
   ): PartnerPaymentIntentCreatedDto {
@@ -574,6 +673,7 @@ export class PartnerPaymentIntentsService {
     );
     return {
       intentId: intent.id,
+      exchangeType: intent.exchangeType ?? PartnerExchangeType.CHARGE,
       payUrl: `${this.embedBaseUrl()}/embed-pay.html#intent=${intent.id}`,
       chargeAmountMs: intent.amount,
       feeAmountMs: intent.feeAmount,
@@ -589,6 +689,7 @@ export class PartnerPaymentIntentsService {
   ): PartnerPaymentIntentViewDto {
     return {
       intentId: intent.id,
+      exchangeType: intent.exchangeType ?? PartnerExchangeType.CHARGE,
       externalOrderId: intent.externalOrderId,
       partnerUserKey: intent.partnerUserKey,
       chargeAmountMs: intent.amount,

@@ -205,17 +205,26 @@ export class PartnerExchangeJobsWorker {
       return;
     }
 
-    const creditAttempts = await this.dataSource
+    const mutationAttemptType =
+      item.job.jobType === PartnerExchangeJobType.DEBIT
+        ? PartnerExchangeAttemptType.DEBIT
+        : PartnerExchangeAttemptType.CREDIT;
+
+    const mutationAttempts = await this.dataSource
       .getRepository(PartnerExchangeAttemptEntity)
       .find({
         where: {
           partnerExchangeId: exchange.id,
-          attemptType: PartnerExchangeAttemptType.CREDIT,
+          attemptType: mutationAttemptType,
         },
         order: { attemptNo: 'ASC' },
       });
 
-    const action = this.decideAction(exchange, creditAttempts, item.job);
+    const action = this.decideAction(
+      exchange,
+      mutationAttempts,
+      item.job,
+    );
     let outcome: PartnerExchangeJobOutcome = {
       status: exchange.status,
       externalResultStatus: exchange.externalResultStatus,
@@ -224,6 +233,15 @@ export class PartnerExchangeJobsWorker {
 
     if (action === 'CREDIT') {
       const result = await this.operationsService.startPartnerCredit(
+        exchange.id,
+      );
+      outcome = {
+        status: result.status,
+        externalResultStatus: result.externalResultStatus,
+        settledStatus: result.settledStatus ?? null,
+      };
+    } else if (action === 'DEBIT') {
+      const result = await this.operationsService.startPartnerDebit(
         exchange.id,
       );
       outcome = {
@@ -241,22 +259,31 @@ export class PartnerExchangeJobsWorker {
         settledStatus: result.settledStatus ?? null,
       };
 
-      // STATUS가 미처리(NOT_FOUND→UNKNOWN)이고 CREDIT 이력이 불명이면
-      // 동일 exchangeId 멱등 CREDIT 1회는 startPartnerCredit이 거부할 수 있음.
-      // ASSET_LOCKED + NOT_REQUESTED 만 CREDIT — 그 외는 STATUS 재조회.
+      // ASSET_LOCKED + NOT_REQUESTED 만 최초 mutation 재시도
       if (
         outcome.status === PartnerExchangeStatus.ASSET_LOCKED &&
         outcome.externalResultStatus ===
           PartnerExternalResultStatus.NOT_REQUESTED
       ) {
-        const credit = await this.operationsService.startPartnerCredit(
-          exchange.id,
-        );
-        outcome = {
-          status: credit.status,
-          externalResultStatus: credit.externalResultStatus,
-          settledStatus: credit.settledStatus ?? null,
-        };
+        if (item.job.jobType === PartnerExchangeJobType.DEBIT) {
+          const debit = await this.operationsService.startPartnerDebit(
+            exchange.id,
+          );
+          outcome = {
+            status: debit.status,
+            externalResultStatus: debit.externalResultStatus,
+            settledStatus: debit.settledStatus ?? null,
+          };
+        } else if (item.job.jobType === PartnerExchangeJobType.CREDIT) {
+          const credit = await this.operationsService.startPartnerCredit(
+            exchange.id,
+          );
+          outcome = {
+            status: credit.status,
+            externalResultStatus: credit.externalResultStatus,
+            settledStatus: credit.settledStatus ?? null,
+          };
+        }
       }
     }
 
@@ -265,9 +292,9 @@ export class PartnerExchangeJobsWorker {
 
   private decideAction(
     exchange: PartnerExchangeEntity,
-    creditAttempts: PartnerExchangeAttemptEntity[],
+    mutationAttempts: PartnerExchangeAttemptEntity[],
     job: PartnerExchangeJobEntity,
-  ): 'CREDIT' | 'STATUS' {
+  ): 'CREDIT' | 'DEBIT' | 'STATUS' {
     if (
       exchange.status === PartnerExchangeStatus.RECONCILIATION_REQUIRED ||
       job.status === PartnerExchangeJobStatus.MANUAL_REVIEW ||
@@ -277,14 +304,18 @@ export class PartnerExchangeJobsWorker {
       return 'STATUS';
     }
 
-    if (creditAttempts.length === 0) {
-      // CREDIT을 한 번도 예약하지 않은 것이 DB상 확실할 때만 최초 CREDIT
+    if (mutationAttempts.length === 0) {
       if (
         exchange.status === PartnerExchangeStatus.ASSET_LOCKED &&
         exchange.externalResultStatus ===
           PartnerExternalResultStatus.NOT_REQUESTED
       ) {
-        return 'CREDIT';
+        if (job.jobType === PartnerExchangeJobType.DEBIT) {
+          return 'DEBIT';
+        }
+        if (job.jobType === PartnerExchangeJobType.CREDIT) {
+          return 'CREDIT';
+        }
       }
       return 'STATUS';
     }
@@ -308,6 +339,25 @@ export class PartnerExchangeJobsWorker {
         item.job.id,
         item.lockedBy,
         item.fenceToken,
+      );
+      return;
+    }
+
+    // settle이 예약·증거 불변식 위반으로 RECON을 남긴 경우 — 자동 FAILED 금지·운영 조사
+    const settleMarkedRecon =
+      outcome.status === PartnerExchangeStatus.RECONCILIATION_REQUIRED ||
+      outcome.settledStatus === PartnerExchangeStatus.RECONCILIATION_REQUIRED;
+    if (settleMarkedRecon) {
+      await this.jobsService.reschedule(
+        item.job.id,
+        item.lockedBy,
+        item.fenceToken,
+        {
+          jobType: PartnerExchangeJobType.STATUS_SYNC,
+          status: PartnerExchangeJobStatus.MANUAL_REVIEW,
+          delayMs: this.jobsService.nextBackoffMs(item.job.attemptCount, true),
+          lastErrorCode: 'RECONCILIATION_REQUIRED',
+        },
       );
       return;
     }

@@ -60,7 +60,8 @@ export class PartnerDashboardSetupDto {
 
   @ApiProperty({
     example: '0',
-    description: '추가로 REDEEM 가능한 금액 (available + creditLimit)',
+    description:
+      '추가로 REDEEM 가능한 여력 (available + creditLimit - locked)',
   })
   remainingCredit!: string;
 }

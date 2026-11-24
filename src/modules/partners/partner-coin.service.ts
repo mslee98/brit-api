@@ -24,12 +24,16 @@ export type PartnerWalletSummary = {
   availableBalance: string;
   lockedBalance: string;
   creditLimit: string;
+  /** available + creditLimit - locked (추가 REDEEM 가능 여력) */
   remainingCredit: string;
 };
 
 /**
  * 업체 Coin Wallet/Ledger.
  * available_balance는 REDEEM으로 -credit_limit까지 음수 허용.
+ * locked_balance는 REDEEM 환전 여력 예약(≠ 사용자 MS 잠금).
+ *
+ * redeemable = available + credit_limit - locked
  */
 @Injectable()
 export class PartnerCoinService {
@@ -58,6 +62,18 @@ export class PartnerCoinService {
     const wallet = await this.ensureWallet(manager, partnerId, {
       allowSuspended: true,
     });
+    if (BigInt(wallet.availableBalance) < -BigInt(creditLimit)) {
+      throw PartnerDomainException.creditLimitExceeded();
+    }
+    // 진행 중 예약이 새 한도 여력을 깨면 거절
+    const nextRedeemable = this.redeemable(
+      wallet.availableBalance,
+      creditLimit,
+      wallet.lockedBalance,
+    );
+    if (BigInt(nextRedeemable) < 0n) {
+      throw PartnerDomainException.creditLimitExceeded();
+    }
     wallet.creditLimit = creditLimit;
     await manager.getRepository(PartnerCoinWalletEntity).save(wallet);
     return this.toSummary(
@@ -117,13 +133,17 @@ export class PartnerCoinService {
     });
   }
 
-  /** REDEEM 완료: 업체 available -amount (-credit_limit 아래로는 거절) */
+  /**
+   * 동기/레거시 REDEEM: available -amount.
+   * 여력 검사에 locked를 포함한다 (redeemable >= amount).
+   */
   async debitAvailable(
     manager: EntityManager,
     params: PartnerCoinMutationParams,
   ): Promise<void> {
     this.assertPositive(params.amount);
     const wallet = await this.ensureWallet(manager, params.partnerId);
+    this.assertRedeemable(wallet, params.amount);
     const nextBalance = subAmount(wallet.availableBalance, params.amount);
     if (BigInt(nextBalance) < -BigInt(wallet.creditLimit ?? '0')) {
       throw PartnerDomainException.creditLimitExceeded();
@@ -135,6 +155,91 @@ export class PartnerCoinService {
       availableDelta: `-${params.amount}`,
       lockedDelta: '0',
     });
+  }
+
+  /** B5 hold: 환전 여력 예약 (locked+) */
+  async reserve(
+    manager: EntityManager,
+    params: PartnerCoinMutationParams,
+  ): Promise<void> {
+    this.assertPositive(params.amount);
+    const wallet = await this.ensureWallet(manager, params.partnerId);
+    this.assertRedeemable(wallet, params.amount);
+    wallet.lockedBalance = addAmount(wallet.lockedBalance, params.amount);
+    await manager.getRepository(PartnerCoinWalletEntity).save(wallet);
+    await this.insertLedger(manager, {
+      ...params,
+      entryType: PartnerCoinLedgerEntryType.REDEEM_RESERVE,
+      availableDelta: '0',
+      lockedDelta: params.amount,
+    });
+  }
+
+  /** B5 abort / FAILED 확정: 예약 해제 (locked-) */
+  async releaseReserve(
+    manager: EntityManager,
+    params: PartnerCoinMutationParams,
+  ): Promise<void> {
+    this.assertPositive(params.amount);
+    const wallet = await this.ensureWallet(manager, params.partnerId);
+    if (BigInt(wallet.lockedBalance) < BigInt(params.amount)) {
+      throw PartnerDomainException.creditLimitExceeded();
+    }
+    wallet.lockedBalance = subAmount(wallet.lockedBalance, params.amount);
+    await manager.getRepository(PartnerCoinWalletEntity).save(wallet);
+    await this.insertLedger(manager, {
+      ...params,
+      entryType: PartnerCoinLedgerEntryType.REDEEM_RESERVE_RELEASE,
+      availableDelta: '0',
+      lockedDelta: `-${params.amount}`,
+    });
+  }
+
+  /** B5 settle SUCCEEDED: available- · locked- */
+  async consumeReserve(
+    manager: EntityManager,
+    params: PartnerCoinMutationParams,
+  ): Promise<void> {
+    this.assertPositive(params.amount);
+    const wallet = await this.ensureWallet(manager, params.partnerId);
+    if (BigInt(wallet.lockedBalance) < BigInt(params.amount)) {
+      throw PartnerDomainException.creditLimitExceeded();
+    }
+    const nextAvailable = subAmount(wallet.availableBalance, params.amount);
+    if (BigInt(nextAvailable) < -BigInt(wallet.creditLimit ?? '0')) {
+      throw PartnerDomainException.creditLimitExceeded();
+    }
+    wallet.availableBalance = nextAvailable;
+    wallet.lockedBalance = subAmount(wallet.lockedBalance, params.amount);
+    await manager.getRepository(PartnerCoinWalletEntity).save(wallet);
+    await this.insertLedger(manager, {
+      ...params,
+      entryType: PartnerCoinLedgerEntryType.REDEEM_RESERVE_CONSUME,
+      availableDelta: `-${params.amount}`,
+      lockedDelta: `-${params.amount}`,
+    });
+  }
+
+  private assertRedeemable(
+    wallet: PartnerCoinWalletEntity,
+    amount: string,
+  ): void {
+    const redeemable = this.redeemable(
+      wallet.availableBalance,
+      wallet.creditLimit ?? '0',
+      wallet.lockedBalance,
+    );
+    if (BigInt(redeemable) < BigInt(amount)) {
+      throw PartnerDomainException.creditLimitExceeded();
+    }
+  }
+
+  private redeemable(
+    availableBalance: string,
+    creditLimit: string,
+    lockedBalance: string,
+  ): string {
+    return subAmount(addAmount(availableBalance, creditLimit), lockedBalance);
   }
 
   private async insertLedger(
@@ -169,7 +274,11 @@ export class PartnerCoinService {
       availableBalance,
       lockedBalance,
       creditLimit,
-      remainingCredit: addAmount(availableBalance, creditLimit),
+      remainingCredit: this.redeemable(
+        availableBalance,
+        creditLimit,
+        lockedBalance,
+      ),
     };
   }
 

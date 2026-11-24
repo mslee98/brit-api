@@ -55,7 +55,14 @@ describe('PartnerExchangeService flow', () => {
   let exchangeLots: PartnerExchangeCoinLotEntity[];
   let exchangeJobs: PartnerExchangeJobEntity[];
   let partnerCoinService: jest.Mocked<
-    Pick<PartnerCoinService, 'creditAvailable' | 'debitAvailable'>
+    Pick<
+      PartnerCoinService,
+      | 'creditAvailable'
+      | 'debitAvailable'
+      | 'reserve'
+      | 'releaseReserve'
+      | 'consumeReserve'
+    >
   >;
   let userService: { findById: jest.Mock };
 
@@ -195,6 +202,9 @@ describe('PartnerExchangeService flow', () => {
     partnerCoinService = {
       creditAvailable: jest.fn().mockResolvedValue(undefined),
       debitAvailable: jest.fn().mockResolvedValue(undefined),
+      reserve: jest.fn().mockResolvedValue(undefined),
+      releaseReserve: jest.fn().mockResolvedValue(undefined),
+      consumeReserve: jest.fn().mockResolvedValue(undefined),
     };
 
     const exchangeRepo = makeRepo(exchanges) as Repository<PartnerExchangeEntity>;
@@ -258,39 +268,44 @@ describe('PartnerExchangeService flow', () => {
       },
     } as unknown as EntityManager;
 
+    const enqueueJob = (
+      jobType: PartnerExchangeJobType,
+    ) =>
+      jest.fn().mockImplementation(
+        async (
+          m: EntityManager,
+          partnerExchangeId: string,
+          now: Date = new Date(),
+        ) => {
+          const repo = m.getRepository(
+            PartnerExchangeJobEntity,
+          ) as typeof jobRepo;
+          const existing = await repo.findOne({
+            where: { partnerExchangeId },
+          });
+          if (existing) return existing;
+          return repo.save(
+            repo.create({
+              partnerExchangeId,
+              jobType,
+              status: PartnerExchangeJobStatus.PENDING,
+              attemptCount: 0,
+              nextRunAt: now,
+              lockedBy: null,
+              leaseExpiresAt: null,
+              fenceToken: '0',
+              lastErrorCode: null,
+              completedAt: null,
+            }),
+          );
+        },
+      );
+
     const partnerExchangeJobsService = {
-      enqueueCreditJobInTransaction: jest
-        .fn()
-        .mockImplementation(
-          async (
-            m: EntityManager,
-            partnerExchangeId: string,
-            now: Date = new Date(),
-          ) => {
-            const repo = m.getRepository(
-              PartnerExchangeJobEntity,
-            ) as typeof jobRepo;
-            const existing = await repo.findOne({
-              where: { partnerExchangeId },
-            });
-            if (existing) return existing;
-            return repo.save(
-              repo.create({
-                partnerExchangeId,
-                jobType: PartnerExchangeJobType.CREDIT,
-                status: PartnerExchangeJobStatus.PENDING,
-                attemptCount: 0,
-                nextRunAt: now,
-                lockedBy: null,
-                leaseExpiresAt: null,
-                fenceToken: '0',
-                lastErrorCode: null,
-                completedAt: null,
-              }),
-            );
-          },
-        ),
+      enqueueCreditJobInTransaction: enqueueJob(PartnerExchangeJobType.CREDIT),
+      enqueueDebitJobInTransaction: enqueueJob(PartnerExchangeJobType.DEBIT),
       ensureCreditJob: jest.fn().mockResolvedValue(undefined),
+      ensureDebitJob: jest.fn().mockResolvedValue(undefined),
     };
 
     const dataSource = {
@@ -499,6 +514,57 @@ describe('PartnerExchangeService flow', () => {
     expect(second.id).toBe(first.id);
     expect(second.status).toBe(PartnerExchangeStatus.ASSET_LOCKED);
     expect(coinService.lockNonSellableInTransaction).not.toHaveBeenCalled();
+  });
+
+  it('beginRedeemHold: ASSET_LOCKED + reserve + DEBIT job, MS/수수료 없음', async () => {
+    const held = await service.beginRedeemHold(partnerId, clientId, {
+      idempotencyKey: 'intent:redeem-1',
+      partnerUserKey: 'A-123',
+      amount: '10000',
+    });
+
+    expect(held.status).toBe(PartnerExchangeStatus.ASSET_LOCKED);
+    expect(held.exchangeType).toBe(PartnerExchangeType.REDEEM);
+    expect(partnerCoinService.reserve).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        partnerId,
+        amount: '10000',
+        referenceType: 'PARTNER_EXCHANGE',
+        referenceId: held.id,
+      }),
+    );
+    expect(exchangeLots).toHaveLength(0);
+    expect(exchangeJobs).toHaveLength(1);
+    expect(exchangeJobs[0]).toMatchObject({
+      partnerExchangeId: held.id,
+      jobType: PartnerExchangeJobType.DEBIT,
+      status: PartnerExchangeJobStatus.PENDING,
+    });
+    expect(coinService.lockNonSellableInTransaction).not.toHaveBeenCalled();
+    expect(coinService.creditSellable).not.toHaveBeenCalled();
+    expect(partnerCoinService.debitAvailable).not.toHaveBeenCalled();
+    expect(partnerCoinService.consumeReserve).not.toHaveBeenCalled();
+    expect(accruals).toHaveLength(0);
+  });
+
+  it('beginRedeemHold 멱등: 동일 키는 reserve 재호출 없음', async () => {
+    const first = await service.beginRedeemHold(partnerId, clientId, {
+      idempotencyKey: 'intent:redeem-idem',
+      partnerUserKey: 'A-123',
+      amount: '10000',
+    });
+    partnerCoinService.reserve.mockClear();
+
+    const second = await service.beginRedeemHold(partnerId, clientId, {
+      idempotencyKey: 'intent:redeem-idem',
+      partnerUserKey: 'A-123',
+      amount: '10000',
+    });
+
+    expect(second.id).toBe(first.id);
+    expect(second.status).toBe(PartnerExchangeStatus.ASSET_LOCKED);
+    expect(partnerCoinService.reserve).not.toHaveBeenCalled();
   });
 
   it('동일 idempotencyKey CHARGE는 기존 결과를 반환하고 원장을 다시 건드리지 않는다', async () => {

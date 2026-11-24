@@ -32,7 +32,8 @@ export class PartnerWalletResponseDto {
 
   @ApiProperty({
     example: '470000',
-    description: '추가로 REDEEM 가능한 금액 (available + creditLimit)',
+    description:
+      '추가로 REDEEM 가능한 여력 (available + creditLimit - locked). locked는 진행 중 REDEEM 예약',
   })
   remainingCredit!: string;
 

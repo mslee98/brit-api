@@ -477,6 +477,15 @@ export class PartnerDomainException {
     });
   }
 
+  /** Production 등 Sandbox 외 Client의 신규 REDEEM 시작 차단 (B5-4) */
+  static redeemNotEnabled(): ForbiddenException {
+    return new ForbiddenException({
+      code: 'PARTNER_REDEEM_NOT_ENABLED',
+      message:
+        '이 연동 환경에서는 환전(REDEEM)을 아직 사용할 수 없어요. Sandbox에서 검증해 주세요.',
+    });
+  }
+
   static exchangeNotFound(): NotFoundException {
     return new NotFoundException({
       code: 'PARTNER_EXCHANGE_NOT_FOUND',
@@ -548,6 +557,29 @@ export class PartnerDomainException {
     return new ConflictException({
       code: 'PARTNER_SETTLEMENT_LOTS_INVALID',
       message: '잠금 Lot 할당이 금액과 맞지 않아요. 대사가 필요해요.',
+    });
+  }
+
+  static settlementReserveInvalid(): ConflictException {
+    return new ConflictException({
+      code: 'PARTNER_SETTLEMENT_RESERVE_INVALID',
+      message:
+        '해당 Exchange의 업체 여력 예약을 확인할 수 없어요. 대사가 필요해요.',
+    });
+  }
+
+  static settlementNotRedeem(): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_SETTLEMENT_NOT_REDEEM',
+      message: 'REDEEM 전환만 이 확정 경로를 사용할 수 있어요.',
+    });
+  }
+
+  static feeSnapshotMissing(): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_FEE_SNAPSHOT_MISSING',
+      message:
+        'Intent 수수료 스냅샷이 없어 확정할 수 없어요. 최신 정책을 임의 적용하지 않아요.',
     });
   }
 

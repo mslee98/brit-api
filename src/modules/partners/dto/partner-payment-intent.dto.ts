@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
+  IsEnum,
   IsObject,
   IsOptional,
   IsString,
@@ -8,9 +9,20 @@ import {
   MaxLength,
 } from 'class-validator';
 
+import { PartnerExchangeType } from '../domain/enums/partner-exchange-type.enum';
 import { PartnerPaymentIntentStatus } from '../domain/enums/partner-payment-intent-status.enum';
 
 export class CreatePartnerPaymentIntentDto {
+  @ApiPropertyOptional({
+    enum: PartnerExchangeType,
+    default: PartnerExchangeType.CHARGE,
+    description:
+      'CHARGE | REDEEM. 생략 시 CHARGE(하위호환). REDEEM은 amount 필수 · Scope EXCHANGE_REDEEM',
+  })
+  @IsOptional()
+  @IsEnum(PartnerExchangeType)
+  exchangeType?: PartnerExchangeType;
+
   @ApiProperty({
     example: 'shop-order-991',
     description: '업체 주문 번호 (업체 내 unique · 멱등)',
@@ -27,7 +39,7 @@ export class CreatePartnerPaymentIntentDto {
   @ApiPropertyOptional({
     example: '50000',
     description:
-      'CHARGE 금액 (MS 최소단위, 양의 정수 문자열). 생략 시 Embed에서 lock (D26). 넣으면 생성 시 즉시 확정(호환)',
+      '금액 (MS 최소단위, 양의 정수 문자열). CHARGE: 생략 시 Embed lock(D26). REDEEM: 필수',
   })
   @IsOptional()
   @IsString()
@@ -78,6 +90,7 @@ export class LockPartnerPaymentIntentAmountDto {
 
 export class PartnerPaymentIntentCreatedDto {
   intentId!: string;
+  exchangeType!: PartnerExchangeType;
   payUrl!: string;
   chargeAmountMs!: string | null;
   feeAmountMs!: string | null;
@@ -89,6 +102,7 @@ export class PartnerPaymentIntentCreatedDto {
 
 export class PartnerPaymentIntentViewDto {
   intentId!: string;
+  exchangeType!: PartnerExchangeType;
   externalOrderId!: string;
   partnerUserKey!: string;
   chargeAmountMs!: string | null;
@@ -106,6 +120,7 @@ export class PartnerPaymentIntentViewDto {
 
 export class EmbedPaymentIntentDto {
   intentId!: string;
+  exchangeType!: PartnerExchangeType;
   partnerName!: string;
   partnerCode!: string;
   partnerUserKeyMasked!: string;

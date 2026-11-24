@@ -481,12 +481,16 @@ export class PartnerExchangeService {
     }
   }
 
-  private isInFlightCharge(exchange: PartnerExchangeEntity): boolean {
+  private isInFlightExchange(exchange: PartnerExchangeEntity): boolean {
     return (
       exchange.status === PartnerExchangeStatus.ASSET_LOCKED ||
       exchange.status === PartnerExchangeStatus.PARTNER_PROCESSING ||
       exchange.status === PartnerExchangeStatus.RECONCILIATION_REQUIRED
     );
+  }
+
+  private isInFlightCharge(exchange: PartnerExchangeEntity): boolean {
+    return this.isInFlightExchange(exchange);
   }
 
   private async ensureInFlightCreditJob(
@@ -496,6 +500,141 @@ export class PartnerExchangeService {
       return;
     }
     await this.partnerExchangeJobsService.ensureCreditJob(exchange.id);
+  }
+
+  private async ensureInFlightDebitJob(
+    exchange: PartnerExchangeEntity,
+  ): Promise<void> {
+    if (!this.isInFlightExchange(exchange)) {
+      return;
+    }
+    await this.partnerExchangeJobsService.ensureDebitJob(exchange.id);
+  }
+
+  /**
+   * B5-1: PIN 후 업체 여력 예약 + Exchange ASSET_LOCKED + DEBIT job.
+   * 사용자 MS 잠금/지급·업체 available 차감·수수료는 없다 (B5-2/3).
+   */
+  async beginRedeemHold(
+    partnerId: string,
+    partnerClientId: string | null,
+    dto: PartnerExchangeRequestDto,
+  ): Promise<PartnerExchangeResponseDto> {
+    await this.requireActivePartner(partnerId);
+
+    const link = await this.linkRepository.findOne({
+      where: {
+        partnerId,
+        partnerUserKey: dto.partnerUserKey.trim(),
+        status: UserPartnerLinkStatus.ACTIVE,
+      },
+    });
+    if (!link) {
+      throw PartnerDomainException.linkNotFound();
+    }
+
+    const user = await this.userService.findById(link.userId);
+    if (!user || user.status !== UserStatus.ACTIVE) {
+      throw PartnerDomainException.userNotActiveForExchange();
+    }
+
+    const existing = await this.exchangeRepository.findOne({
+      where: { partnerId, idempotencyKey: dto.idempotencyKey },
+    });
+    if (existing) {
+      await this.ensureInFlightDebitJob(existing);
+      return this.mapIdempotentExchange(
+        existing,
+        partnerId,
+        PartnerExchangeType.REDEEM,
+        dto,
+        link,
+      );
+    }
+
+    const asset = await this.resolveAsset(partnerId, dto.assetCode);
+
+    try {
+      return await this.dataSource.transaction(async (manager) => {
+        const exchangeRepo = manager.getRepository(PartnerExchangeEntity);
+        const dup = await exchangeRepo.findOne({
+          where: { partnerId, idempotencyKey: dto.idempotencyKey },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (dup) {
+          if (this.isInFlightExchange(dup)) {
+            await this.partnerExchangeJobsService.enqueueDebitJobInTransaction(
+              manager,
+              dup.id,
+            );
+          }
+          return this.mapIdempotentExchange(
+            dup,
+            partnerId,
+            PartnerExchangeType.REDEEM,
+            dto,
+            link,
+          );
+        }
+
+        const now = new Date();
+        const exchange = await exchangeRepo.save(
+          exchangeRepo.create({
+            exchangeNumber: this.nextExchangeNumber(PartnerExchangeType.REDEEM),
+            idempotencyKey: dto.idempotencyKey,
+            userPartnerLinkId: link.id,
+            userId: link.userId,
+            partnerId,
+            partnerAssetId: asset.id,
+            partnerClientId,
+            exchangeType: PartnerExchangeType.REDEEM,
+            amount: dto.amount,
+            status: PartnerExchangeStatus.REQUESTED,
+            partnerTransactionId: dto.partnerTransactionId ?? null,
+            requestedAt: now,
+          }),
+        );
+
+        await this.partnerCoinService.reserve(manager, {
+          partnerId,
+          amount: dto.amount,
+          entryType: PartnerCoinLedgerEntryType.REDEEM_RESERVE,
+          referenceType: EXCHANGE_REF,
+          referenceId: exchange.id,
+          description: `Partner REDEEM reserve ${exchange.exchangeNumber}`,
+        });
+
+        exchange.status = PartnerExchangeStatus.ASSET_LOCKED;
+        exchange.assetLockedAt = new Date();
+        const saved = await exchangeRepo.save(exchange);
+
+        await this.partnerExchangeJobsService.enqueueDebitJobInTransaction(
+          manager,
+          saved.id,
+          saved.assetLockedAt ?? now,
+        );
+
+        return PartnerExchangeResponseDto.from(saved);
+      });
+    } catch (error) {
+      if (!this.isUniqueViolation(error)) {
+        throw error;
+      }
+      const raced = await this.exchangeRepository.findOne({
+        where: { partnerId, idempotencyKey: dto.idempotencyKey },
+      });
+      if (!raced) {
+        throw PartnerDomainException.exchangeIdempotencyConflict();
+      }
+      await this.ensureInFlightDebitJob(raced);
+      return this.mapIdempotentExchange(
+        raced,
+        partnerId,
+        PartnerExchangeType.REDEEM,
+        dto,
+        link,
+      );
+    }
   }
 
   /**

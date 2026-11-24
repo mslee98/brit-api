@@ -60,6 +60,16 @@ describe('PartnerCoinService', () => {
     });
   }
 
+  function reserveParams(amount: string, referenceId = 'ex-hold') {
+    return {
+      partnerId,
+      amount,
+      entryType: PartnerCoinLedgerEntryType.REDEEM_RESERVE,
+      referenceType: 'PARTNER_EXCHANGE',
+      referenceId,
+    };
+  }
+
   it('한도 안에서는 CHARGE credit 후 REDEEM debit으로 음수 잔액을 허용한다', async () => {
     const m = manager() as never;
     await service.updateCreditLimit(m, partnerId, '100000');
@@ -112,7 +122,7 @@ describe('PartnerCoinService', () => {
       expect(ledgers).toHaveLength(1);
     });
 
-    it('요약에 남은 한도(available + credit_limit)를 담는다', async () => {
+    it('요약에 redeemable(available + credit_limit - locked)을 담는다', async () => {
       const m = manager() as never;
       expect(await service.getWalletSummary(m, partnerId)).toEqual({
         availableBalance: '0',
@@ -135,6 +145,90 @@ describe('PartnerCoinService', () => {
       ).rejects.toMatchObject({
         response: { code: 'PARTNER_CREDIT_LIMIT_INVALID' },
       });
+    });
+  });
+
+  describe('reserve / locked', () => {
+    it('reserve는 locked를 올리고 remainingCredit을 줄인다', async () => {
+      const m = manager() as never;
+      await service.updateCreditLimit(m, partnerId, '100000');
+      await service.reserve(m, reserveParams('80000'));
+      expect(wallets.get(partnerId)?.lockedBalance).toBe('80000');
+      expect(wallets.get(partnerId)?.availableBalance).toBe('0');
+      expect(await service.getWalletSummary(m, partnerId)).toMatchObject({
+        remainingCredit: '20000',
+      });
+      expect(ledgers[0]).toMatchObject({
+        entryType: PartnerCoinLedgerEntryType.REDEEM_RESERVE,
+        lockedDelta: '80000',
+        availableDelta: '0',
+      });
+    });
+
+    it('동시 예약 합이 한도를 넘으면 두 번째를 거절한다', async () => {
+      const m = manager() as never;
+      await service.updateCreditLimit(m, partnerId, '100000');
+      await service.reserve(m, reserveParams('80000', 'a'));
+      await expect(
+        service.reserve(m, reserveParams('80000', 'b')),
+      ).rejects.toMatchObject({
+        response: { code: 'PARTNER_CREDIT_LIMIT_EXCEEDED' },
+      });
+      expect(wallets.get(partnerId)?.lockedBalance).toBe('80000');
+      expect(ledgers).toHaveLength(1);
+    });
+
+    it('예약 중 debitAvailable은 남은 여력만 허용한다', async () => {
+      const m = manager() as never;
+      await service.updateCreditLimit(m, partnerId, '100000');
+      await service.reserve(m, reserveParams('80000'));
+      await expect(redeem('20001')).rejects.toMatchObject({
+        response: { code: 'PARTNER_CREDIT_LIMIT_EXCEEDED' },
+      });
+      await redeem('20000');
+      expect(wallets.get(partnerId)?.availableBalance).toBe('-20000');
+      expect(wallets.get(partnerId)?.lockedBalance).toBe('80000');
+    });
+
+    it('releaseReserve는 locked를 되돌린다', async () => {
+      const m = manager() as never;
+      await service.updateCreditLimit(m, partnerId, '100000');
+      await service.reserve(m, reserveParams('50000'));
+      await service.releaseReserve(m, {
+        ...reserveParams('50000'),
+        entryType: PartnerCoinLedgerEntryType.REDEEM_RESERVE_RELEASE,
+      });
+      expect(wallets.get(partnerId)?.lockedBalance).toBe('0');
+      expect(await service.getWalletSummary(m, partnerId)).toMatchObject({
+        remainingCredit: '100000',
+      });
+    });
+
+    it('consumeReserve는 available과 locked를 함께 줄인다', async () => {
+      const m = manager() as never;
+      await service.updateCreditLimit(m, partnerId, '100000');
+      await service.reserve(m, reserveParams('40000'));
+      await service.consumeReserve(m, {
+        ...reserveParams('40000'),
+        entryType: PartnerCoinLedgerEntryType.REDEEM_RESERVE_CONSUME,
+      });
+      expect(wallets.get(partnerId)?.availableBalance).toBe('-40000');
+      expect(wallets.get(partnerId)?.lockedBalance).toBe('0');
+      expect(ledgers.at(-1)).toMatchObject({
+        entryType: PartnerCoinLedgerEntryType.REDEEM_RESERVE_CONSUME,
+        availableDelta: '-40000',
+        lockedDelta: '-40000',
+      });
+    });
+
+    it('한도 하향이 진행 중 예약 여력을 깨면 거절한다', async () => {
+      const m = manager() as never;
+      await service.updateCreditLimit(m, partnerId, '100000');
+      await service.reserve(m, reserveParams('80000'));
+      await expect(service.updateCreditLimit(m, partnerId, '50000')).rejects.toMatchObject({
+        response: { code: 'PARTNER_CREDIT_LIMIT_EXCEEDED' },
+      });
+      expect(wallets.get(partnerId)?.creditLimit).toBe('100000');
     });
   });
 });

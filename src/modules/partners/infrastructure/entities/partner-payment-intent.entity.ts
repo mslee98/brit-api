@@ -10,14 +10,15 @@ import {
 } from 'typeorm';
 
 import { UserEntity } from '../../../users/infrastructure/entities/user.entity';
+import { PartnerExchangeType } from '../../domain/enums/partner-exchange-type.enum';
 import { PartnerPaymentIntentStatus } from '../../domain/enums/partner-payment-intent-status.enum';
 import { PartnerClientEntity } from './partner-client.entity';
 import { PartnerExchangeEntity } from './partner-exchange.entity';
 import { PartnerEntity } from './partner.entity';
 
 /**
- * partner_payment_intents — 업체 CHARGE 일회성 Intent.
- * 실제 원장은 partner_exchanges. Embed PIN 후 B4-1 잠금(PAYMENT_PROCESSING).
+ * partner_payment_intents — 업체 CHARGE/REDEEM 일회성 Intent.
+ * 실제 원장은 partner_exchanges. Embed PIN 후 hold(PAYMENT_PROCESSING).
  */
 @Entity({ name: 'partner_payment_intents' })
 @Index('ux_partner_payment_intents_external_order', ['partnerId', 'externalOrderId'], {
@@ -46,6 +47,15 @@ export class PartnerPaymentIntentEntity {
   /** 업체 주문/멱등 키 (partner 내 unique) */
   @Column({ type: 'varchar', length: 100, name: 'external_order_id' })
   externalOrderId!: string;
+
+  /** CHARGE | REDEEM. 생성 후 변경 불가 */
+  @Column({
+    type: 'varchar',
+    length: 20,
+    name: 'exchange_type',
+    default: PartnerExchangeType.CHARGE,
+  })
+  exchangeType!: PartnerExchangeType;
 
   @Column({ type: 'varchar', length: 255, name: 'partner_user_key' })
   partnerUserKey!: string;

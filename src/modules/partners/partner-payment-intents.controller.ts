@@ -16,11 +16,9 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 
-import { PartnerClientScopeCode } from './domain/enums/partner-client-scope-code.enum';
 import { CreatePartnerPaymentIntentDto } from './dto/partner-payment-intent.dto';
 import {
   PartnerClientAuthGuard,
-  RequirePartnerScopes,
   type PartnerClientAuthRequest,
 } from './guards/partner-client-auth.guard';
 import { PartnerPaymentIntentsService } from './partner-payment-intents.service';
@@ -30,7 +28,6 @@ import { PartnerPaymentIntentsService } from './partner-payment-intents.service'
 @ApiHeader({ name: 'X-Partner-Client-Id', required: true })
 @ApiHeader({ name: 'X-Partner-Api-Secret', required: true })
 @UseGuards(PartnerClientAuthGuard)
-@RequirePartnerScopes(PartnerClientScopeCode.EXCHANGE_CHARGE)
 @Controller('partner/payments/intents')
 export class PartnerPaymentIntentsController {
   constructor(
@@ -40,7 +37,8 @@ export class PartnerPaymentIntentsController {
   @Post()
   @HttpCode(201)
   @ApiOperation({
-    summary: 'B3 — CHARGE Intent 생성 · Embed payUrl 발급 (PIN 승인용)',
+    summary:
+      'CHARGE/REDEEM Intent 생성 · Embed payUrl (Scope는 exchangeType별 서비스 검증)',
   })
   create(
     @Req() req: PartnerClientAuthRequest,
@@ -54,7 +52,7 @@ export class PartnerPaymentIntentsController {
   }
 
   @Get(':id')
-  @ApiOperation({ summary: 'B3 — Intent 상태 조회 (업체 서버)' })
+  @ApiOperation({ summary: 'Intent 상태 조회 (업체 서버)' })
   get(
     @Req() req: PartnerClientAuthRequest,
     @Param('id', ParseUUIDPipe) id: string,

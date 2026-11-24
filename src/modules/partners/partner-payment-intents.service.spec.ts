@@ -6,11 +6,16 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { CoinService } from '../coins/coin.service';
 import { UserStatus } from '../users/domain/enums/user-status.enum';
 import { UserService } from '../users/user.service';
+import { PartnerClientEnvironment } from './domain/enums/partner-client-environment.enum';
+import { PartnerClientScopeCode } from './domain/enums/partner-client-scope-code.enum';
+import { PartnerExchangeType } from './domain/enums/partner-exchange-type.enum';
 import { PartnerPaymentIntentStatus } from './domain/enums/partner-payment-intent-status.enum';
 import { PartnerStatus } from './domain/enums/partner-status.enum';
 import { UserPartnerLinkStatus } from './domain/enums/user-partner-link-status.enum';
 import { PartnerAssetEntity } from './infrastructure/entities/partner-asset.entity';
+import { PartnerClientEntity } from './infrastructure/entities/partner-client.entity';
 import { PartnerClientOriginEntity } from './infrastructure/entities/partner-client-origin.entity';
+import { PartnerClientScopeEntity } from './infrastructure/entities/partner-client-scope.entity';
 import { PartnerPaymentIntentEntity } from './infrastructure/entities/partner-payment-intent.entity';
 import { PartnerEntity } from './infrastructure/entities/partner.entity';
 import { UserPartnerLinkEntity } from './infrastructure/entities/user-partner-link.entity';
@@ -18,6 +23,7 @@ import { PartnerExchangeService } from './partner-exchange.service';
 import { PartnerFeePoliciesService } from './partner-fee-policies.service';
 import { PartnerPaymentIntentsService } from './partner-payment-intents.service';
 import { FeeRoundingRule } from './domain/enums/fee-rounding-rule.enum';
+import { PartnerFeeTarget } from './domain/enums/partner-fee-target.enum';
 
 type Row = { id?: string } & Record<string, unknown>;
 
@@ -102,13 +108,25 @@ describe('PartnerPaymentIntentsService', () => {
   let service: PartnerPaymentIntentsService;
   let intents: Map<string, Row>;
   let links: Map<string, Row>;
+  let clients: Map<string, Row>;
   let beginChargeLockMock: jest.Mock;
+  let beginRedeemHoldMock: jest.Mock;
   let verifyPinMock: jest.Mock;
   let getWalletMock: jest.Mock;
 
   beforeEach(async () => {
     intents = new Map();
     links = new Map();
+    clients = new Map<string, Row>([
+      [
+        clientId,
+        {
+          id: clientId,
+          partnerId,
+          environment: PartnerClientEnvironment.SANDBOX,
+        },
+      ],
+    ]);
     const partners = new Map<string, Row>([
       [
         partnerId,
@@ -142,10 +160,33 @@ describe('PartnerPaymentIntentsService', () => {
         },
       ],
     ]);
+    const scopes = new Map<string, Row>([
+      [
+        's-charge',
+        {
+          id: 's-charge',
+          partnerClientId: clientId,
+          scopeCode: PartnerClientScopeCode.EXCHANGE_CHARGE,
+        },
+      ],
+      [
+        's-redeem',
+        {
+          id: 's-redeem',
+          partnerClientId: clientId,
+          scopeCode: PartnerClientScopeCode.EXCHANGE_REDEEM,
+        },
+      ],
+    ]);
 
     beginChargeLockMock = jest.fn().mockResolvedValue({
       id: 'ex-1',
       exchangeNumber: 'CH-1',
+      status: 'ASSET_LOCKED',
+    });
+    beginRedeemHoldMock = jest.fn().mockResolvedValue({
+      id: 'ex-r1',
+      exchangeNumber: 'RD-1',
       status: 'ASSET_LOCKED',
     });
     verifyPinMock = jest.fn().mockResolvedValue(undefined);
@@ -165,6 +206,10 @@ describe('PartnerPaymentIntentsService', () => {
           useValue: memoryRepo(origins),
         },
         {
+          provide: getRepositoryToken(PartnerClientScopeEntity),
+          useValue: memoryRepo(scopes),
+        },
+        {
           provide: getRepositoryToken(PartnerEntity),
           useValue: memoryRepo(partners),
         },
@@ -177,8 +222,15 @@ describe('PartnerPaymentIntentsService', () => {
           useValue: memoryRepo(links),
         },
         {
+          provide: getRepositoryToken(PartnerClientEntity),
+          useValue: memoryRepo(clients),
+        },
+        {
           provide: PartnerExchangeService,
-          useValue: { beginChargeLock: beginChargeLockMock },
+          useValue: {
+            beginChargeLock: beginChargeLockMock,
+            beginRedeemHold: beginRedeemHoldMock,
+          },
         },
         {
           provide: PartnerFeePoliciesService,
@@ -188,6 +240,7 @@ describe('PartnerPaymentIntentsService', () => {
               feeRateBps: 0,
               fixedFeeAmount: '0',
               roundingRule: FeeRoundingRule.FLOOR,
+              target: PartnerFeeTarget.CHARGE,
             }),
           },
         },
@@ -514,5 +567,136 @@ describe('PartnerPaymentIntentsService', () => {
     ).rejects.toMatchObject({
       response: { code: 'PARTNER_PAYMENT_INTENT_AMOUNT_LOCKED' },
     });
+  });
+
+  it('REDEEM create requires amount and authorizes via beginRedeemHold', async () => {
+    await expect(
+      service.create(partnerId, clientId, {
+        exchangeType: PartnerExchangeType.REDEEM,
+        externalOrderId: 'redeem-order-001',
+        partnerUserKey: 'A-123',
+        returnOrigin: origin,
+      }),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_PAYMENT_INTENT_AMOUNT_REQUIRED' },
+    });
+
+    const created = await service.create(partnerId, clientId, {
+      exchangeType: PartnerExchangeType.REDEEM,
+      externalOrderId: 'redeem-order-001',
+      partnerUserKey: 'A-123',
+      amount: '80000',
+      returnOrigin: origin,
+    });
+    expect(created.exchangeType).toBe(PartnerExchangeType.REDEEM);
+    expect(created.chargeAmountMs).toBe('80000');
+
+    await expect(
+      service.lockAmount(created.intentId, userId, { amount: '80000' }),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_PAYMENT_INTENT_AMOUNT_LOCKED' },
+    });
+
+    const result = await service.authorize(created.intentId, userId, {
+      pin: '123456',
+    });
+    expect(beginRedeemHoldMock).toHaveBeenCalledWith(
+      partnerId,
+      clientId,
+      expect.objectContaining({
+        idempotencyKey: `intent:${created.intentId}`,
+        amount: '80000',
+      }),
+    );
+    expect(beginChargeLockMock).not.toHaveBeenCalled();
+    expect(result.status).toBe(PartnerPaymentIntentStatus.PAYMENT_PROCESSING);
+    expect(result.partnerExchangeId).toBe('ex-r1');
+  });
+
+  it('동일 externalOrderId에 CHARGE/REDEEM 타입 불일치면 conflict', async () => {
+    await service.create(partnerId, clientId, {
+      exchangeType: PartnerExchangeType.CHARGE,
+      externalOrderId: 'mixed-order',
+      partnerUserKey: 'A-123',
+      amount: '10000',
+      returnOrigin: origin,
+    });
+    await expect(
+      service.create(partnerId, clientId, {
+        exchangeType: PartnerExchangeType.REDEEM,
+        externalOrderId: 'mixed-order',
+        partnerUserKey: 'A-123',
+        amount: '10000',
+        returnOrigin: origin,
+      }),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_PAYMENT_INTENT_CONFLICT' },
+    });
+  });
+
+  it('REDEEM Embed: needsAmount false · MS 0이어도 canAuthorize', async () => {
+    getWalletMock.mockResolvedValue({ nonSellableBalance: '0' });
+    const created = await service.create(partnerId, clientId, {
+      exchangeType: PartnerExchangeType.REDEEM,
+      externalOrderId: 'redeem-embed-ms0',
+      partnerUserKey: 'A-123',
+      amount: '50000',
+      returnOrigin: origin,
+    });
+    const embed = await service.getForEmbed(created.intentId, userId);
+    expect(embed.exchangeType).toBe(PartnerExchangeType.REDEEM);
+    expect(embed.needsAmount).toBe(false);
+    expect(embed.canAuthorize).toBe(true);
+    expect(embed.chargeAmountMs).toBe('50000');
+  });
+
+  it('Production Client는 신규 REDEEM create·authorize를 거절한다', async () => {
+    clients.set(clientId, {
+      id: clientId,
+      partnerId,
+      environment: PartnerClientEnvironment.PRODUCTION,
+    });
+
+    await expect(
+      service.create(partnerId, clientId, {
+        exchangeType: PartnerExchangeType.REDEEM,
+        externalOrderId: 'redeem-prod-blocked',
+        partnerUserKey: 'A-123',
+        amount: '10000',
+        returnOrigin: origin,
+      }),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_REDEEM_NOT_ENABLED' },
+    });
+
+    // Sandbox로 만든 Intent를 Production Client로 바꿔 authorize 방어
+    clients.set(clientId, {
+      id: clientId,
+      partnerId,
+      environment: PartnerClientEnvironment.SANDBOX,
+    });
+    const created = await service.create(partnerId, clientId, {
+      exchangeType: PartnerExchangeType.REDEEM,
+      externalOrderId: 'redeem-prod-auth-block',
+      partnerUserKey: 'A-123',
+      amount: '10000',
+      returnOrigin: origin,
+    });
+    clients.set(clientId, {
+      id: clientId,
+      partnerId,
+      environment: PartnerClientEnvironment.PRODUCTION,
+    });
+
+    const embed = await service.getForEmbed(created.intentId, userId);
+    expect(embed.canAuthorize).toBe(false);
+    expect(embed.blockReason).toMatch(/환전/);
+
+    await expect(
+      service.authorize(created.intentId, userId, { pin: '123456' }),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_REDEEM_NOT_ENABLED' },
+    });
+    expect(beginRedeemHoldMock).not.toHaveBeenCalled();
   });
 });

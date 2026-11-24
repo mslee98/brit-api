@@ -15,6 +15,7 @@ import { PartnerClientSecretType } from './domain/enums/partner-client-secret-ty
 import { PartnerExchangeAttemptResult } from './domain/enums/partner-exchange-attempt-result.enum';
 import { PartnerExchangeAttemptType } from './domain/enums/partner-exchange-attempt-type.enum';
 import { PartnerExchangeStatus } from './domain/enums/partner-exchange-status.enum';
+import { PartnerExchangeType } from './domain/enums/partner-exchange-type.enum';
 import { PartnerExternalResultStatus } from './domain/enums/partner-external-result-status.enum';
 import { PartnerDomainException } from './exceptions/partner.exceptions';
 import { PartnerAssetEntity } from './infrastructure/entities/partner-asset.entity';
@@ -47,9 +48,11 @@ export type StartPartnerCreditResult = {
   settledStatus?: PartnerExchangeStatus | null;
 };
 
+export type StartPartnerOperationResult = StartPartnerCreditResult;
+
 /**
- * B4-2: 업체 Operations CREDIT/STATUS 오케스트레이션.
- * MS 차감·수수료는 하지 않는다 (B4-3).
+ * B4-2/B5-2: 업체 Operations CREDIT·DEBIT·STATUS 오케스트레이션.
+ * MS 확정·수수료·예약 소진은 settle(B4-3/B5-3)이 담당한다.
  */
 @Injectable()
 export class PartnerOperationsService {
@@ -77,12 +80,42 @@ export class PartnerOperationsService {
   ) {}
 
   /**
-   * ASSET_LOCKED Exchange에 대해 CREDIT 1회 시도.
+   * ASSET_LOCKED CHARGE Exchange에 대해 CREDIT 1회 시도.
    * 실행권: ASSET_LOCKED + NOT_REQUESTED 만 획득. 이미 진행 중이면 skip.
    */
   async startPartnerCredit(
     exchangeId: string,
   ): Promise<StartPartnerCreditResult> {
+    return this.startPartnerMutation(exchangeId, 'CREDIT');
+  }
+
+  /**
+   * B5-2: ASSET_LOCKED REDEEM Exchange에 대해 DEBIT 1회 시도.
+   * 예약 해제·MS 지급은 settle(`commitRedeem`/`abortRedeem`)이 담당한다.
+   */
+  async startPartnerDebit(
+    exchangeId: string,
+  ): Promise<StartPartnerOperationResult> {
+    return this.startPartnerMutation(exchangeId, 'DEBIT');
+  }
+
+  private async startPartnerMutation(
+    exchangeId: string,
+    operation: 'CREDIT' | 'DEBIT',
+  ): Promise<StartPartnerCreditResult> {
+    const attemptType =
+      operation === 'CREDIT'
+        ? PartnerExchangeAttemptType.CREDIT
+        : PartnerExchangeAttemptType.DEBIT;
+    const expectedExchangeType =
+      operation === 'CREDIT'
+        ? PartnerExchangeType.CHARGE
+        : PartnerExchangeType.REDEEM;
+    const productionSkipReason =
+      operation === 'CREDIT'
+        ? 'PRODUCTION_CREDIT_DISABLED'
+        : 'PRODUCTION_DEBIT_DISABLED';
+
     const prepared = await this.dataSource.transaction(async (manager) => {
       const exchangeRepo = manager.getRepository(PartnerExchangeEntity);
       const attemptRepo = manager.getRepository(PartnerExchangeAttemptEntity);
@@ -93,6 +126,14 @@ export class PartnerOperationsService {
       });
       if (!exchange) {
         throw PartnerDomainException.exchangeNotFound();
+      }
+
+      if (exchange.exchangeType !== expectedExchangeType) {
+        return {
+          kind: 'skip' as const,
+          exchange,
+          reason: 'EXCHANGE_TYPE_MISMATCH',
+        };
       }
 
       if (
@@ -148,12 +189,11 @@ export class PartnerOperationsService {
         };
       }
 
-      // Sandbox 한정 실제 CREDIT (Production은 B4-3/4 전 금지)
       if (client.environment !== PartnerClientEnvironment.SANDBOX) {
         return {
           kind: 'skip' as const,
           exchange,
-          reason: 'PRODUCTION_CREDIT_DISABLED',
+          reason: productionSkipReason,
         };
       }
 
@@ -170,7 +210,9 @@ export class PartnerOperationsService {
         baseUrl = assertSafeOperationsBaseUrl(
           client.operationsBaseUrl,
           client.environment,
-        ).toString().replace(/\/$/, '');
+        )
+          .toString()
+          .replace(/\/$/, '');
       } catch {
         return {
           kind: 'skip' as const,
@@ -228,7 +270,7 @@ export class PartnerOperationsService {
       const bodyObj = {
         exchangeId: exchange.id,
         exchangeNumber: exchange.exchangeNumber,
-        operation: 'CREDIT',
+        operation,
         partnerUserKey: link?.partnerUserKey ?? '',
         amount: exchange.amount,
         assetCode: asset?.assetCode ?? '',
@@ -248,7 +290,7 @@ export class PartnerOperationsService {
         attemptRepo.create({
           partnerExchangeId: exchange.id,
           attemptNo,
-          attemptType: PartnerExchangeAttemptType.CREDIT,
+          attemptType,
           requestId,
           requestHash,
           result: PartnerExchangeAttemptResult.REQUESTED,
@@ -271,6 +313,7 @@ export class PartnerOperationsService {
         rawBody,
         signingSecret,
         keyId: secret.id,
+        attemptType,
       };
     });
 
@@ -285,7 +328,6 @@ export class PartnerOperationsService {
       };
     }
 
-    // HTTP는 DB 트랜잭션 밖
     const callResult = await this.operationsClient.call({
       baseUrl: prepared.baseUrl,
       method: 'POST',
@@ -299,7 +341,7 @@ export class PartnerOperationsService {
       exchangeId: prepared.exchange.id,
       attemptId: prepared.attempt.id,
       callResult,
-      attemptType: PartnerExchangeAttemptType.CREDIT,
+      attemptType: prepared.attemptType,
     });
 
     return this.afterExternalOutcome(prepared.exchange.id);

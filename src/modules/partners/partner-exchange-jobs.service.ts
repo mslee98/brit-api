@@ -30,6 +30,34 @@ export class PartnerExchangeJobsService {
     partnerExchangeId: string,
     now: Date = new Date(),
   ): Promise<PartnerExchangeJobEntity> {
+    return this.enqueueJobInTransaction(
+      manager,
+      partnerExchangeId,
+      PartnerExchangeJobType.CREDIT,
+      now,
+    );
+  }
+
+  /** B5-1: REDEEM hold와 동일 TX에 DEBIT Outbox */
+  async enqueueDebitJobInTransaction(
+    manager: EntityManager,
+    partnerExchangeId: string,
+    now: Date = new Date(),
+  ): Promise<PartnerExchangeJobEntity> {
+    return this.enqueueJobInTransaction(
+      manager,
+      partnerExchangeId,
+      PartnerExchangeJobType.DEBIT,
+      now,
+    );
+  }
+
+  private async enqueueJobInTransaction(
+    manager: EntityManager,
+    partnerExchangeId: string,
+    jobType: PartnerExchangeJobType,
+    now: Date,
+  ): Promise<PartnerExchangeJobEntity> {
     const jobRepo = manager.getRepository(PartnerExchangeJobEntity);
     const existing = await jobRepo.findOne({
       where: { partnerExchangeId },
@@ -41,7 +69,7 @@ export class PartnerExchangeJobsService {
     return jobRepo.save(
       jobRepo.create({
         partnerExchangeId,
-        jobType: PartnerExchangeJobType.CREDIT,
+        jobType,
         status: PartnerExchangeJobStatus.PENDING,
         attemptCount: 0,
         nextRunAt: now,
@@ -56,6 +84,17 @@ export class PartnerExchangeJobsService {
 
   /** 멱등 경로 등 트랜잭션 밖에서 job 보장 */
   async ensureCreditJob(partnerExchangeId: string): Promise<void> {
+    return this.ensureJob(partnerExchangeId, PartnerExchangeJobType.CREDIT);
+  }
+
+  async ensureDebitJob(partnerExchangeId: string): Promise<void> {
+    return this.ensureJob(partnerExchangeId, PartnerExchangeJobType.DEBIT);
+  }
+
+  private async ensureJob(
+    partnerExchangeId: string,
+    jobType: PartnerExchangeJobType,
+  ): Promise<void> {
     const existing = await this.jobRepository.findOne({
       where: { partnerExchangeId },
     });
@@ -66,7 +105,7 @@ export class PartnerExchangeJobsService {
       await this.jobRepository.save(
         this.jobRepository.create({
           partnerExchangeId,
-          jobType: PartnerExchangeJobType.CREDIT,
+          jobType,
           status: PartnerExchangeJobStatus.PENDING,
           attemptCount: 0,
           nextRunAt: new Date(),

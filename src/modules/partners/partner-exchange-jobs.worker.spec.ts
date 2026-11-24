@@ -28,6 +28,7 @@ describe('PartnerExchangeJobsWorker', () => {
   };
   let operationsService: {
     startPartnerCredit: jest.Mock;
+    startPartnerDebit: jest.Mock;
     syncPartnerResult: jest.Mock;
   };
   let chargeSettlementService: {
@@ -83,6 +84,15 @@ describe('PartnerExchangeJobsWorker', () => {
     };
     operationsService = {
       startPartnerCredit: jest.fn().mockResolvedValue({
+        exchangeId,
+        status: PartnerExchangeStatus.PARTNER_PROCESSING,
+        externalResultStatus: PartnerExternalResultStatus.PROCESSING,
+        partnerTransactionId: null,
+        skipped: false,
+        skipReason: null,
+        settledStatus: null,
+      }),
+      startPartnerDebit: jest.fn().mockResolvedValue({
         exchangeId,
         status: PartnerExchangeStatus.PARTNER_PROCESSING,
         externalResultStatus: PartnerExternalResultStatus.PROCESSING,
@@ -197,5 +207,90 @@ describe('PartnerExchangeJobsWorker', () => {
     );
     expect(operationsService.syncPartnerResult).not.toHaveBeenCalled();
     expect(jobsService.markCompleted).toHaveBeenCalled();
+  });
+
+  it('DEBIT job + ASSET_LOCKED → startPartnerDebit only (B5-2)', async () => {
+    dataSource.transaction.mockImplementation(
+      async (fn: (m: unknown) => Promise<unknown>) =>
+        fn({
+          query: jest.fn().mockResolvedValue([{ id: jobId }]),
+          getRepository: jest.fn().mockReturnValue({
+            findOne: jest.fn().mockResolvedValue({
+              id: jobId,
+              partnerExchangeId: exchangeId,
+              jobType: PartnerExchangeJobType.DEBIT,
+              status: PartnerExchangeJobStatus.PENDING,
+              attemptCount: 0,
+              fenceToken: '0',
+              lockedBy: null,
+              leaseExpiresAt: null,
+              nextRunAt: new Date(),
+            } as PartnerExchangeJobEntity),
+            save: jest.fn(async (job: PartnerExchangeJobEntity) => job),
+          }),
+        }),
+    );
+    exchangeRepo.findOne.mockResolvedValue({
+      id: exchangeId,
+      status: PartnerExchangeStatus.ASSET_LOCKED,
+      externalResultStatus: PartnerExternalResultStatus.NOT_REQUESTED,
+    });
+    attemptRepo.find.mockResolvedValue([]);
+
+    await worker.processBatch();
+
+    expect(operationsService.startPartnerDebit).toHaveBeenCalledWith(
+      exchangeId,
+    );
+    expect(operationsService.startPartnerCredit).not.toHaveBeenCalled();
+    expect(operationsService.syncPartnerResult).not.toHaveBeenCalled();
+  });
+
+  it('DEBIT attempt 존재 → STATUS 우선, DEBIT·CREDIT 재호출 없음', async () => {
+    dataSource.transaction.mockImplementation(
+      async (fn: (m: unknown) => Promise<unknown>) =>
+        fn({
+          query: jest.fn().mockResolvedValue([{ id: jobId }]),
+          getRepository: jest.fn().mockReturnValue({
+            findOne: jest.fn().mockResolvedValue({
+              id: jobId,
+              partnerExchangeId: exchangeId,
+              jobType: PartnerExchangeJobType.DEBIT,
+              status: PartnerExchangeJobStatus.PENDING,
+              attemptCount: 1,
+              fenceToken: '0',
+              lockedBy: null,
+              leaseExpiresAt: null,
+              nextRunAt: new Date(),
+            } as PartnerExchangeJobEntity),
+            save: jest.fn(async (job: PartnerExchangeJobEntity) => job),
+          }),
+        }),
+    );
+    exchangeRepo.findOne.mockResolvedValue({
+      id: exchangeId,
+      status: PartnerExchangeStatus.PARTNER_PROCESSING,
+      externalResultStatus: PartnerExternalResultStatus.UNKNOWN,
+    });
+    attemptRepo.find.mockResolvedValue([
+      { id: 'att-d1', attemptType: 'DEBIT', result: 'REQUESTED' },
+    ]);
+    operationsService.syncPartnerResult.mockResolvedValue({
+      exchangeId,
+      status: PartnerExchangeStatus.PARTNER_PROCESSING,
+      externalResultStatus: PartnerExternalResultStatus.PROCESSING,
+      partnerTransactionId: null,
+      skipped: false,
+      skipReason: null,
+      settledStatus: null,
+    });
+
+    await worker.processBatch();
+
+    expect(operationsService.syncPartnerResult).toHaveBeenCalledWith(
+      exchangeId,
+    );
+    expect(operationsService.startPartnerDebit).not.toHaveBeenCalled();
+    expect(operationsService.startPartnerCredit).not.toHaveBeenCalled();
   });
 });
