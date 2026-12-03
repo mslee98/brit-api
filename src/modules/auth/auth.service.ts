@@ -2,9 +2,15 @@ import { Inject, Injectable, forwardRef } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, QueryFailedError, Repository } from 'typeorm';
+import {
+  DataSource,
+  EntityManager,
+  QueryFailedError,
+  Repository,
+} from 'typeorm';
 
 import {
+  decryptAccountNumber,
   encryptAccountNumber,
   hashAccountNumber,
   maskAccountNumber,
@@ -27,16 +33,26 @@ import { ConsentType } from '../users/domain/enums/consent-type.enum';
 import { UserRole } from '../users/domain/enums/user-role.enum';
 import { UserStatus } from '../users/domain/enums/user-status.enum';
 import { UserService } from '../users/user.service';
+import { ChangePasswordDto } from './dto/change-password.dto';
+import { ChangeTransactionPinDto } from './dto/change-transaction-pin.dto';
+import { CheckAccountNumberDto } from './dto/check-account-number.dto';
 import { CheckLoginIdDto } from './dto/check-login-id.dto';
 import { CheckNicknameDto } from './dto/check-nickname.dto';
+import { CheckPhoneDto } from './dto/check-phone.dto';
+import { CheckResidentNumberDto } from './dto/check-resident-number.dto';
+import { FindLoginIdDto } from './dto/find-login-id.dto';
 import { LoginDto } from './dto/login.dto';
-import { RegisterDto } from './dto/register.dto';
+import { RecoverAccountDto } from './dto/recover-account.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
+import { RegisterDto } from './dto/register.dto';
+import { ResetTransactionPinDto } from './dto/reset-transaction-pin.dto';
 import { UpdateRegistrationDto } from './dto/update-registration.dto';
+import { VerifyRecoveryPinDto } from './dto/verify-recovery-pin.dto';
 import { AuthDomainException } from './exceptions/auth.exceptions';
 import { AuthClientType } from './domain/enums/auth-client-type.enum';
 import { UserSessionStatus } from './domain/enums/user-session-status.enum';
 import { UserSessionEntity } from './infrastructure/entities/user-session.entity';
+import { maskLoginId } from './utils/mask-login-id.util';
 
 const RESERVED_LOGIN_IDS = new Set([
   'admin',
@@ -47,6 +63,20 @@ const RESERVED_LOGIN_IDS = new Set([
   'null',
   'undefined',
 ]);
+
+const LOGIN_PASSWORD_MIN_LENGTH = 8;
+const LOGIN_PASSWORD_MAX_LENGTH = 72;
+
+/** FE `isValidLoginPassword`와 동일 — 영문·숫자 포함 8~72자 */
+function isValidLoginPassword(password: string): boolean {
+  if (
+    password.length < LOGIN_PASSWORD_MIN_LENGTH ||
+    password.length > LOGIN_PASSWORD_MAX_LENGTH
+  ) {
+    return false;
+  }
+  return /[a-zA-Z]/.test(password) && /\d/.test(password);
+}
 
 export type AuthTokenPair = {
   accessToken: string;
@@ -127,12 +157,214 @@ export class AuthService {
     return { available: !exists };
   }
 
-  async checkNickname(
-    dto: CheckNicknameDto,
-  ): Promise<{ available: boolean }> {
+  async checkNickname(dto: CheckNicknameDto): Promise<{ available: boolean }> {
     const nickname = dto.nickname.trim();
     const exists = await this.userService.existsByNickname(nickname);
     return { available: !exists };
+  }
+
+  async checkPhone(dto: CheckPhoneDto): Promise<{ available: boolean }> {
+    let phoneE164: string;
+    try {
+      phoneE164 = toPhoneE164(dto.phone);
+    } catch {
+      throw AuthDomainException.invalidPhone();
+    }
+    const exists = await this.userService.existsByPhoneE164(phoneE164);
+    return { available: !exists };
+  }
+
+  async checkResidentNumber(
+    dto: CheckResidentNumberDto,
+  ): Promise<{ available: boolean }> {
+    let residentRegistrationNumber: string;
+    try {
+      ({ residentRegistrationNumber } = parseResidentRegistrationNumber(
+        dto.residentRegistrationNumber,
+      ));
+    } catch {
+      throw AuthDomainException.invalidRrn();
+    }
+    const exists = await this.userService.existsByResidentRegistrationNumber(
+      residentRegistrationNumber,
+    );
+    return { available: !exists };
+  }
+
+  async checkAccountNumber(
+    dto: CheckAccountNumberDto,
+  ): Promise<{ available: boolean }> {
+    const accountNumber = dto.bankAccountNumber.replace(/\D/g, '');
+    if (accountNumber.length < 10) {
+      throw AuthDomainException.invalidAccountNumber();
+    }
+    const identityPepper =
+      this.configService.getOrThrow<string>('IDENTITY_PEPPER');
+    const accountNumberHash = hashAccountNumber(accountNumber, identityPepper);
+    const exists =
+      await this.userService.existsByAccountNumberHash(accountNumberHash);
+    return { available: !exists };
+  }
+
+  /**
+   * 비로그인 아이디 찾기.
+   * phone + name + birthDate 후보 → ACTIVE(또는 최근) 계좌 끝 4자리 확인.
+   * 실패는 항상 LOGIN_ID_LOOKUP_FAILED (존재 여부 미노출).
+   */
+  async findLoginId(dto: FindLoginIdDto): Promise<{ loginIdMasked: string }> {
+    const candidate = await this.resolveIdentityUser(dto, 'lookup');
+    return { loginIdMasked: maskLoginId(candidate.loginId) };
+  }
+
+  /** 비밀번호 재설정 — verify 단계. 신원만 확인 */
+  async verifyRecoveryIdentity(
+    dto: FindLoginIdDto,
+  ): Promise<{ verified: true }> {
+    await this.resolveIdentityUser(dto, 'recovery');
+    return { verified: true };
+  }
+
+  /** 비밀번호 재설정 — pin 단계. 신원 + 거래 PIN */
+  async verifyRecoveryPin(
+    dto: VerifyRecoveryPinDto,
+  ): Promise<{ verified: true }> {
+    const candidate = await this.resolveIdentityUser(dto, 'recovery');
+    try {
+      await this.userService.verifyTransactionPin(candidate.id, dto.pin);
+    } catch {
+      throw AuthDomainException.recoveryFailed();
+    }
+    return { verified: true };
+  }
+
+  /**
+   * 비밀번호 재설정 완료.
+   * 신원 + PIN 재검증 후 로그인 비밀번호 갱신, 전 세션 revoke.
+   * 민감 기능 쿨다운 시각은 응답으로만 내려 FE가 미러링한다 (DB 컬럼은 후속).
+   */
+  async recoverAccount(
+    dto: RecoverAccountDto,
+  ): Promise<{ success: true; sensitiveActionsLockedUntil: string }> {
+    if (!isValidLoginPassword(dto.newLoginPassword)) {
+      throw AuthDomainException.invalidPassword();
+    }
+
+    const candidate = await this.resolveIdentityUser(dto, 'recovery');
+    try {
+      await this.userService.verifyTransactionPin(candidate.id, dto.pin);
+    } catch {
+      throw AuthDomainException.recoveryFailed();
+    }
+
+    const passwordHash = await hashSecret(dto.newLoginPassword);
+    await this.userService.updatePasswordHash(candidate.id, passwordHash);
+    await this.logoutAll(candidate.id);
+
+    const lockedUntil = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    return {
+      success: true,
+      sensitiveActionsLockedUntil: lockedUntil.toISOString(),
+    };
+  }
+
+  /**
+   * phone + name + birthDate + 계좌 끝 4자리로 사용자 확정.
+   * mode에 따라 실패 예외만 다르게 던진다.
+   */
+  private async resolveIdentityUser(
+    dto: FindLoginIdDto,
+    mode: 'lookup' | 'recovery' | 'pin-reset',
+  ): Promise<{ id: string; loginId: string }> {
+    let phoneE164: string;
+    try {
+      phoneE164 = toPhoneE164(dto.phone);
+    } catch {
+      this.throwIdentityFail(mode);
+    }
+
+    const candidate = await this.userService.findUserForLoginIdLookup(
+      phoneE164,
+      dto.name,
+      dto.birthDate,
+    );
+    if (!candidate) {
+      this.throwIdentityFail(mode);
+    }
+
+    const encrypted = await this.userService.getBankAccountEncryptedForLookup(
+      candidate.id,
+    );
+    if (!encrypted) {
+      this.throwIdentityFail(mode);
+    }
+
+    const encryptionKey = this.configService.getOrThrow<string>(
+      'ACCOUNT_ENCRYPTION_KEY',
+    );
+    let accountNumber: string;
+    try {
+      accountNumber = decryptAccountNumber(encrypted, encryptionKey);
+    } catch {
+      this.throwIdentityFail(mode);
+    }
+
+    const digits = accountNumber.replace(/\D/g, '');
+    if (digits.slice(-4) !== dto.accountNumberLast4) {
+      this.throwIdentityFail(mode);
+    }
+
+    return candidate;
+  }
+
+  private throwIdentityFail(mode: 'lookup' | 'recovery' | 'pin-reset'): never {
+    if (mode === 'lookup') {
+      throw AuthDomainException.loginIdLookupFailed();
+    }
+    if (mode === 'pin-reset') {
+      throw AuthDomainException.pinResetFailed();
+    }
+    throw AuthDomainException.recoveryFailed();
+  }
+
+  /**
+   * 로그인 사용자 거래 PIN 분실 재설정 — verify 단계.
+   * 신원은 세션 userId와 일치해야 한다.
+   */
+  async verifyPinResetIdentity(
+    userId: string,
+    dto: FindLoginIdDto,
+  ): Promise<{ verified: true }> {
+    const candidate = await this.resolveIdentityUser(dto, 'pin-reset');
+    if (candidate.id !== userId) {
+      throw AuthDomainException.pinResetFailed();
+    }
+    return { verified: true };
+  }
+
+  /**
+   * 로그인 사용자 거래 PIN 분실 재설정 완료.
+   * 신원 재검증 후 새 PIN 해시 갱신. 세션은 유지.
+   */
+  async resetTransactionPin(
+    userId: string,
+    dto: ResetTransactionPinDto,
+  ): Promise<{ success: true }> {
+    if (!/^\d{6}$/.test(dto.newPin)) {
+      throw AuthDomainException.invalidPin();
+    }
+
+    const candidate = await this.resolveIdentityUser(dto, 'pin-reset');
+    if (candidate.id !== userId) {
+      throw AuthDomainException.pinResetFailed();
+    }
+
+    const pinPepper = this.configService.getOrThrow<string>(
+      'TRANSACTION_PIN_PEPPER',
+    );
+    const pinHash = await hashTransactionPin(dto.newPin, pinPepper);
+    await this.userService.updatePinHash(userId, pinHash);
+
+    return { success: true };
   }
 
   async register(dto: RegisterDto): Promise<RegisterResponse> {
@@ -151,13 +383,8 @@ export class AuthService {
       typeof parseResidentRegistrationNumber
     >['genderCode'];
     try {
-      ({
-        residentRegistrationNumber,
-        birthDate,
-        genderCode,
-      } = parseResidentRegistrationNumber(
-        dto.residentRegistrationNumber,
-      ));
+      ({ residentRegistrationNumber, birthDate, genderCode } =
+        parseResidentRegistrationNumber(dto.residentRegistrationNumber));
     } catch {
       throw AuthDomainException.invalidRrn();
     }
@@ -175,9 +402,7 @@ export class AuthService {
       throw AuthDomainException.nameMismatch();
     }
 
-    const bank = await this.banksService.findActiveByCode(
-      dto.bankCode,
-    );
+    const bank = await this.banksService.findActiveByCode(dto.bankCode);
     if (!bank) {
       throw AuthDomainException.invalidBankCode();
     }
@@ -422,6 +647,65 @@ export class AuthService {
     );
   }
 
+  /**
+   * 로그인된 사용자 비밀번호 변경.
+   * 성공 시 현재 세션만 남기고 다른 기기 세션을 종료한다.
+   */
+  async changePassword(
+    userId: string,
+    currentSessionId: string,
+    dto: ChangePasswordDto,
+  ): Promise<{ success: true }> {
+    if (!isValidLoginPassword(dto.newPassword)) {
+      throw AuthDomainException.invalidPassword();
+    }
+    if (dto.currentPassword === dto.newPassword) {
+      throw AuthDomainException.samePassword();
+    }
+
+    const user = await this.userService.findById(userId);
+    if (!user) {
+      throw AuthDomainException.sessionNotFound();
+    }
+
+    const matched = await verifySecret(dto.currentPassword, user.passwordHash);
+    if (!matched) {
+      throw AuthDomainException.passwordIncorrect();
+    }
+
+    const passwordHash = await hashSecret(dto.newPassword);
+    await this.userService.updatePasswordHash(userId, passwordHash);
+    await this.revokeOtherSessionsForUser(userId, currentSessionId);
+
+    return { success: true };
+  }
+
+  /**
+   * 로그인된 사용자 거래 PIN 변경.
+   * 세션은 유지한다. 복구 쿨다운(SENSITIVE_LOCKED) 서버 검사는 Recovery 연동 후.
+   */
+  async changeTransactionPin(
+    userId: string,
+    dto: ChangeTransactionPinDto,
+  ): Promise<{ success: true }> {
+    if (!/^\d{6}$/.test(dto.currentPin) || !/^\d{6}$/.test(dto.newPin)) {
+      throw AuthDomainException.invalidPin();
+    }
+    if (dto.currentPin === dto.newPin) {
+      throw AuthDomainException.invalidPin();
+    }
+
+    await this.userService.verifyTransactionPin(userId, dto.currentPin);
+
+    const pinPepper = this.configService.getOrThrow<string>(
+      'TRANSACTION_PIN_PEPPER',
+    );
+    const pinHash = await hashTransactionPin(dto.newPin, pinPepper);
+    await this.userService.updatePinHash(userId, pinHash);
+
+    return { success: true };
+  }
+
   async countActiveSessions(userId: string): Promise<number> {
     return this.sessionRepository.count({
       where: { userId, status: UserSessionStatus.ACTIVE },
@@ -545,10 +829,7 @@ export class AuthService {
       where: { previousRefreshTokenHash: refreshTokenHash },
     });
     if (reused) {
-      await this.revokeAllActiveSessions(
-        reused.userId,
-        'REFRESH_TOKEN_REUSE',
-      );
+      await this.revokeAllActiveSessions(reused.userId, 'REFRESH_TOKEN_REUSE');
       throw AuthDomainException.refreshTokenReuse();
     }
 

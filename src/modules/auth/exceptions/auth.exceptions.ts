@@ -20,6 +20,14 @@ export class AuthDomainException {
     });
   }
 
+  /** 아이디 찾기 실패 — 존재 여부 미노출 */
+  static loginIdLookupFailed(): NotFoundException {
+    return new NotFoundException({
+      code: 'LOGIN_ID_LOOKUP_FAILED',
+      message: '일치하는 계정을 찾지 못했어요.',
+    });
+  }
+
   static invalidNickname(): BadRequestException {
     return new BadRequestException({
       code: 'INVALID_NICKNAME',
@@ -176,6 +184,28 @@ export class AuthDomainException {
     });
   }
 
+  /** 로그인 상태 비밀번호 변경 — 현재 비밀번호 불일치 (세션 유지, 400) */
+  static passwordIncorrect(): BadRequestException {
+    return new BadRequestException({
+      code: 'PASSWORD_INCORRECT',
+      message: '현재 비밀번호가 올바르지 않아요.',
+    });
+  }
+
+  static invalidPassword(): BadRequestException {
+    return new BadRequestException({
+      code: 'INVALID_PASSWORD',
+      message: '비밀번호는 영문·숫자 포함 8자 이상이어야 해요.',
+    });
+  }
+
+  static samePassword(): BadRequestException {
+    return new BadRequestException({
+      code: 'SAME_PASSWORD',
+      message: '새 비밀번호는 현재 비밀번호와 달라야 해요.',
+    });
+  }
+
   static invalidRefreshToken(): UnauthorizedException {
     return new UnauthorizedException({
       code: 'INVALID_REFRESH_TOKEN',
@@ -201,6 +231,22 @@ export class AuthDomainException {
     return new NotFoundException({
       code: 'AUTH_SESSION_NOT_FOUND',
       message: '로그인 세션을 찾을 수 없어요.',
+    });
+  }
+
+  /** 계정 복구 — 신원/PIN 불일치 시 존재 여부 미노출 */
+  static recoveryFailed(): NotFoundException {
+    return new NotFoundException({
+      code: 'RECOVERY_FAILED',
+      message: '일치하는 계정을 찾지 못했어요.',
+    });
+  }
+
+  /** 거래 PIN 분실 재설정 — 신원 불일치·세션 유저 불일치 시 존재 여부 미노출 */
+  static pinResetFailed(): NotFoundException {
+    return new NotFoundException({
+      code: 'PIN_RESET_FAILED',
+      message: '일치하는 계정을 찾지 못했어요.',
     });
   }
 }
