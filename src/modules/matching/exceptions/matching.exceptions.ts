@@ -1,9 +1,19 @@
 import {
   ConflictException,
+  GoneException,
   NotFoundException,
 } from '@nestjs/common';
 
 export class MatchingDomainException {
+  /** B1: 레거시 POST /match 공개 진입 차단. Apply→Accept만 사용. */
+  static matchEndpointRetired(): GoneException {
+    return new GoneException({
+      code: 'MATCH_ENDPOINT_RETIRED',
+      message:
+        '이 경로는 더 이상 쓸 수 없어요. 판매자 수락 신청(apply)을 이용해 주세요.',
+    });
+  }
+
   static buyOrderNotMatchable(): ConflictException {
     return new ConflictException({
       code: 'MATCHING_BUY_ORDER_NOT_MATCHABLE',

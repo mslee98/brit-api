@@ -1,23 +1,23 @@
 import { Inject, Injectable, forwardRef } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Repository } from 'typeorm';
 
 import {
   buildPaginationMeta,
   PaginationMeta,
 } from '../../common/dto/pagination-query.dto';
 import { TradeRequestOrigin } from '../matching/domain/enums/trade-request-origin.enum';
-import { MatchingService } from '../matching/matching.service';
 import {
   ApplyBuyOrderDto,
   CreateMarketTradeRequestDto,
   MatchBuyOrderDto,
-  MatchBuyOrderResponseDto,
   ApplyBuyOrderResponseDto,
   MatchingCandidatesResponseDto,
   MatchingStatusResponseDto,
   SearchMatchingCandidatesDto,
 } from '../matching/dto/matching-response.dto';
+import { MatchingDomainException } from '../matching/exceptions/matching.exceptions';
+import { MatchingService } from '../matching/matching.service';
 import { UserProfileEntity } from '../users/infrastructure/entities/user-profile.entity';
 import { UserEntity } from '../users/infrastructure/entities/user.entity';
 import { UserService } from '../users/user.service';
@@ -42,10 +42,18 @@ import { OrderRealtimePublisher } from './realtime/order-realtime.publisher';
 import { nextOrderNumber } from './utils/order-number.util';
 import { isPositiveAmountString } from '../coins/utils/coin-amount.util';
 
+/** B9: 진행 중 Buy 1건 (MATCHING / REQUEST_PENDING / MATCHED). FE 배너는 UX만. */
+const MAX_ACTIVE_BUY_ORDERS = 1;
+const ACTIVE_BUY_ORDER_STATUSES = [
+  BuyOrderStatus.MATCHING,
+  BuyOrderStatus.REQUEST_PENDING,
+  BuyOrderStatus.MATCHED,
+] as const;
+
 /**
  * 구매 탐색 세션 생성·취소·조회.
- * Trade 즉시 생성: MatchingService.selectMatch.
  * 판매자 수락 신청: MatchingService.applyToSellOrder.
+ * 레거시 match HTTP는 B1에서 차단.
  */
 @Injectable()
 export class BuyOrderService {
@@ -115,9 +123,9 @@ export class BuyOrderService {
           sellOrderId: dto.sellOrderId,
           expectedMatchType: BuyMatchType.EXACT,
           expectedCoinAmount: dto.expectedCoinAmount,
-          origin: TradeRequestOrigin.MARKET,
         },
         idempotencyKey,
+        TradeRequestOrigin.MARKET,
       );
     });
 
@@ -145,6 +153,16 @@ export class BuyOrderService {
     }
 
     await this.userService.assertP2pEligibleInTransaction(manager, buyerUserId);
+
+    const activeCount = await orderRepository.count({
+      where: {
+        buyerUserId,
+        status: In([...ACTIVE_BUY_ORDER_STATUSES]),
+      },
+    });
+    if (activeCount >= MAX_ACTIVE_BUY_ORDERS) {
+      throw OrderDomainException.activeBuyOrderExists();
+    }
 
     const orderNumber = await nextOrderNumber(manager, 'BO');
     const order = orderRepository.create({
@@ -179,12 +197,16 @@ export class BuyOrderService {
     return this.matchingService.listCandidates(buyerUserId, orderId, query);
   }
 
+  /**
+   * 레거시 즉시 매칭. B1부터 410 Gone.
+   * 본문(`MatchingService.selectMatch`)은 B12에서 삭제. Apply→Accept만.
+   */
   async selectMatch(
-    buyerUserId: string,
-    orderId: string,
-    dto: MatchBuyOrderDto,
-  ): Promise<MatchBuyOrderResponseDto> {
-    return this.matchingService.selectMatch(buyerUserId, orderId, dto);
+    _buyerUserId: string,
+    _orderId: string,
+    _dto: MatchBuyOrderDto,
+  ): Promise<never> {
+    throw MatchingDomainException.matchEndpointRetired();
   }
 
   async applyToSellOrder(

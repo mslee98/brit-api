@@ -305,6 +305,22 @@ describe('P0-4 Buy/Sell Orders', () => {
                 store.buyOrders.size,
               ],
               find: async () => [...store.buyOrders.values()],
+              count: async ({
+                where,
+              }: {
+                where: { buyerUserId: string; status?: unknown };
+              }) =>
+                [...store.buyOrders.values()].filter((o) => {
+                  if (o.buyerUserId !== where.buyerUserId) return false;
+                  const st = where.status as
+                    | string
+                    | { _value?: string[] }
+                    | undefined;
+                  if (st == null) return true;
+                  if (typeof st === 'string') return o.status === st;
+                  const vals = st._value;
+                  return Array.isArray(vals) ? vals.includes(o.status) : true;
+                }).length,
             };
           }
           throw new Error(`Unexpected entity ${String(entity)}`);
@@ -527,6 +543,23 @@ describe('P0-4 Buy/Sell Orders', () => {
 
     const cancelled = await buyService.cancelBuyOrder(userId, created.id);
     expect(cancelled.status).toBe(BuyOrderStatus.CANCELLED);
+  });
+
+  it('B9: second active BuyOrder is rejected', async () => {
+    await buyService.createBuyOrder(
+      userId,
+      { coinAmount: '200000' },
+      'idem-buy-b9-a',
+    );
+    await expect(
+      buyService.createBuyOrder(
+        userId,
+        { coinAmount: '100000' },
+        'idem-buy-b9-b',
+      ),
+    ).rejects.toMatchObject({
+      response: { code: 'ACTIVE_BUY_ORDER_EXISTS' },
+    });
   });
 
   it('Case6: BuyOrder MATCHED cannot cancel', async () => {

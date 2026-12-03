@@ -70,6 +70,14 @@ export class TradeDomainException {
     });
   }
 
+  /** B2: 쌍방취소 진행 중에는 입금 확인(코인 이전) 불가 */
+  static cannotConfirmDuringCancellation(): ConflictException {
+    return new ConflictException({
+      code: 'TRADE_CANNOT_CONFIRM_DURING_CANCELLATION',
+      message: '취소 합의가 진행 중이라 입금 확인할 수 없어요.',
+    });
+  }
+
   static alreadyCompleted(): ConflictException {
     return new ConflictException({
       code: 'TRADE_ALREADY_COMPLETED',

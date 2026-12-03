@@ -3,6 +3,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 
 import { AdminsModule } from '../admins/admins.module';
 import { AuthGuardsModule } from '../auth/auth-guards.module';
+import { CoinsModule } from '../coins/coins.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { UsersModule } from '../users/users.module';
 import { BuyOrderEntity } from '../orders/infrastructure/entities/buy-order.entity';
@@ -32,6 +33,7 @@ import { TradeRequestReservationService } from './trade-request-reservation.serv
     AuthGuardsModule,
     AdminsModule,
     UsersModule,
+    CoinsModule,
     TradesModule,
     forwardRef(() => OrdersModule),
     NotificationsModule,

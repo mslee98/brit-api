@@ -75,6 +75,14 @@ export class OrderDomainException {
     });
   }
 
+  /** B9: 동시 진행 Buy(MATCHING|REQUEST_PENDING|MATCHED) 상한 */
+  static activeBuyOrderExists(): ConflictException {
+    return new ConflictException({
+      code: 'ACTIVE_BUY_ORDER_EXISTS',
+      message: '진행 중인 구매가 있어요. 이어서 진행하거나 취소해 주세요.',
+    });
+  }
+
   static idempotencyKeyRequired(): BadRequestException {
     return new BadRequestException({
       code: 'IDEMPOTENCY_KEY_REQUIRED',

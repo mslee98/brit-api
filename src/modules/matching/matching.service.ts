@@ -46,8 +46,6 @@ import {
   AcceptTradeRequestResponseDto,
   ApplyBuyOrderResponseDto,
   ApplyBuyOrderDto,
-  MatchBuyOrderDto,
-  MatchBuyOrderResponseDto,
   MatchingCandidateItemDto,
   MatchingCandidatesResponseDto,
   MatchingStatusResponseDto,
@@ -81,7 +79,8 @@ type CandidateRow = {
 /**
  * Browse+Select 매칭.
  * Candidate 조회는 Projection.
- * Trade 즉시 생성: selectMatch. 판매자 수락 신청: applyToSellOrder (M2).
+ * 판매자 수락 신청: applyToSellOrder. Trade 생성은 Accept.
+ * 레거시 즉시 match 본문은 B12에서 삭제. HTTP는 MATCH_ENDPOINT_RETIRED.
  */
 @Injectable()
 export class MatchingService {
@@ -100,148 +99,6 @@ export class MatchingService {
     private readonly orderRealtime: OrderRealtimePublisher,
   ) {}
 
-  async selectMatch(
-    buyerUserId: string,
-    buyOrderId: string,
-    dto: MatchBuyOrderDto,
-  ): Promise<MatchBuyOrderResponseDto> {
-    const previousSellRemaining: string[] = [];
-    const matched = await this.dataSource.transaction(async (manager) => {
-      const buyOrderRepository = manager.getRepository(BuyOrderEntity);
-      const buyOrder = await buyOrderRepository.findOne({
-        where: { id: buyOrderId, buyerUserId },
-        lock: { mode: 'pessimistic_write' },
-      });
-      if (!buyOrder) {
-        throw MatchingDomainException.buyOrderNotFound();
-      }
-      if (buyOrder.status === BuyOrderStatus.MATCHED) {
-        throw MatchingDomainException.alreadyMatched();
-      }
-      if (buyOrder.status !== BuyOrderStatus.MATCHING) {
-        throw MatchingDomainException.buyOrderNotMatchable();
-      }
-      if (this.isBuyOrderTimedOut(buyOrder, new Date())) {
-        buyOrder.status = BuyOrderStatus.EXPIRED;
-        buyOrder.nextMatchableAt = null;
-        await buyOrderRepository.save(buyOrder);
-        throw MatchingDomainException.buyOrderNotMatchable();
-      }
-
-      const sellOrder = await manager.getRepository(SellOrderEntity).findOne({
-        where: { id: dto.sellOrderId },
-        lock: { mode: 'pessimistic_write' },
-      });
-      if (!sellOrder || !this.isSellOrderSelectable(sellOrder, buyOrder.buyerUserId)) {
-        throw MatchingDomainException.sellOrderUnavailable();
-      }
-
-      const policy = await this.findActiveMatchingPolicy(manager);
-      const computed = this.computeMatch(
-        buyOrder.coinAmount,
-        sellOrder.remainingCoinAmount,
-        policy.nearMatchMaxRatioBps,
-      );
-      if (!computed) {
-        throw MatchingDomainException.sellOrderUnavailable();
-      }
-      if (
-        computed.matchType !== dto.expectedMatchType ||
-        computed.coinAmount !== dto.expectedCoinAmount
-      ) {
-        throw MatchingDomainException.candidateChanged();
-      }
-
-      const sellerBank =
-        await this.userService.getActiveBankAccountPlaintextInTransaction(
-          manager,
-          sellOrder.sellerUserId,
-        );
-      if (!sellerBank) {
-        throw MatchingDomainException.sellOrderUnavailable();
-      }
-
-      const matchAmount = BigInt(computed.coinAmount);
-      const remaining = BigInt(sellOrder.remainingCoinAmount);
-      const reserved = BigInt(sellOrder.reservedCoinAmount);
-      if (remaining < matchAmount) {
-        throw MatchingDomainException.sellOrderUnavailable();
-      }
-
-      const nextRemaining = remaining - matchAmount;
-      const nextReserved = reserved + matchAmount;
-      sellOrder.remainingCoinAmount = nextRemaining.toString();
-      sellOrder.reservedCoinAmount = nextReserved.toString();
-      sellOrder.status = deriveSellOrderStatus(nextRemaining, nextReserved);
-      await manager.getRepository(SellOrderEntity).save(sellOrder);
-      previousSellRemaining.push(remaining.toString());
-
-      const now = new Date();
-      const lotAllocations = await this.allocateTradeCoinLotsFifo(
-        manager,
-        sellOrder.id,
-        matchAmount,
-      );
-
-      const trade = await this.tradeService.createMatchedTradeInTransaction(
-        manager,
-        {
-          buyOrderId: buyOrder.id,
-          sellOrderId: sellOrder.id,
-          buyerUserId: buyOrder.buyerUserId,
-          sellerUserId: sellOrder.sellerUserId,
-          coinAmount: computed.coinAmount,
-          sellerBank: {
-            bankAccountId: sellerBank.bankAccountId,
-            bankCode: sellerBank.bankCode,
-            accountNumber: sellerBank.accountNumber,
-            accountHolderName: sellerBank.accountHolderName,
-          },
-          buyerPaymentTimeoutSeconds: policy.buyerPaymentTimeoutSeconds,
-          sellerConfirmationTimeoutSeconds:
-            policy.sellerConfirmationTimeoutSeconds,
-          lotAllocations,
-          now,
-        },
-      );
-
-      await manager.getRepository(MatchingAttemptEntity).save(
-        manager.getRepository(MatchingAttemptEntity).create({
-          buyOrderId: buyOrder.id,
-          sellOrderId: sellOrder.id,
-          result: MatchingAttemptResult.MATCHED,
-          tradeId: trade.id,
-          reasonCode: null,
-          attemptedAt: now,
-        }),
-      );
-
-      buyOrder.status = BuyOrderStatus.MATCHED;
-      buyOrder.matchedAt = now;
-      buyOrder.matchedCoinAmount = computed.coinAmount;
-      buyOrder.matchType = computed.matchType;
-      buyOrder.nextMatchableAt = null;
-      await buyOrderRepository.save(buyOrder);
-
-      return {
-        buyOrderId: buyOrder.id,
-        tradeId: trade.id,
-        match: {
-          type: computed.matchType,
-          coinAmount: computed.coinAmount,
-        },
-        tradeStatus: TradeStatus.WAITING_BUYER_PAYMENT,
-      };
-    });
-    this.orderRealtime.publishBuyOrder(buyOrderId);
-    this.orderRealtime.publishSellOrder(dto.sellOrderId);
-    this.orderRealtime.publishMatchingChanged(
-      dto.sellOrderId,
-      previousSellRemaining,
-    );
-    return matched;
-  }
-
   /**
    * 구매자 Apply: 물량 선점 + TradeRequest PENDING_SELLER.
    * Trade는 만들지 않음 (Accept = M3).
@@ -252,6 +109,7 @@ export class MatchingService {
     dto: ApplyBuyOrderDto,
     idempotencyKey: string,
   ): Promise<ApplyBuyOrderResponseDto> {
+    // B8: 공개 Apply는 항상 MATCHING (body.origin 무시)
     const applied = await this.dataSource.transaction((manager) =>
       this.applyToSellOrderInTransaction(
         manager,
@@ -259,6 +117,7 @@ export class MatchingService {
         buyOrderId,
         dto,
         idempotencyKey,
+        TradeRequestOrigin.MATCHING,
       ),
     );
     this.publishTradeRequestApplied(applied.tradeRequestId);
@@ -281,6 +140,8 @@ export class MatchingService {
     buyOrderId: string,
     dto: ApplyBuyOrderDto,
     idempotencyKey: string,
+    /** B8: 호출 경로가 결정. dto.origin은 사용하지 않음 */
+    origin: TradeRequestOrigin = TradeRequestOrigin.MATCHING,
   ): Promise<ApplyBuyOrderResponseDto> {
     const key = idempotencyKey.trim();
 
@@ -390,7 +251,7 @@ export class MatchingService {
           requestedCoinAmount: computed.coinAmount,
           matchType: computed.matchType,
           status: TradeRequestStatus.PENDING_SELLER,
-          origin: dto.origin ?? TradeRequestOrigin.MATCHING,
+          origin,
           expiresAt,
           rejectionReasonCode: null,
           acceptedAt: null,
@@ -549,6 +410,13 @@ export class MatchingService {
       });
       if (!sellOrder) {
         throw MatchingDomainException.requestStale();
+      }
+      // B6: 판매 취소 후에도 Accept로 Trade·계좌가 열리지 않게
+      if (
+        sellOrder.status === SellOrderStatus.CANCELLED ||
+        sellOrder.cancelledAt != null
+      ) {
+        throw MatchingDomainException.sellOrderUnavailable();
       }
 
       const reserved = BigInt(sellOrder.reservedCoinAmount);

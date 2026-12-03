@@ -1089,6 +1089,23 @@ describe('P0-6 TradeService', () => {
     expect(store.sellOrders.get(SELL_ORDER_ID)?.reservedCoinAmount).toBe('0');
   });
 
+  it('쌍방취소 요청 후 confirmPayment 거부 (B2)', async () => {
+    await service.reportPayment(BUYER_ID, TRADE_ID);
+    await service.requestCancellation(BUYER_ID, TRADE_ID, '합의 취소');
+
+    const afterRequest = await service.getMyTrade(SELLER_ID, TRADE_ID);
+    expect(afterRequest.actions.canConfirmPayment).toBe(false);
+
+    await expect(
+      service.confirmPayment(SELLER_ID, TRADE_ID),
+    ).rejects.toMatchObject({
+      response: { code: 'TRADE_CANNOT_CONFIRM_DURING_CANCELLATION' },
+    });
+    expect(store.trades.get(TRADE_ID)?.status).toBe(
+      TradeStatus.WAITING_SELLER_CONFIRMATION,
+    );
+  });
+
   it('COMPLETED 거래 취소 거부', async () => {
     await service.reportPayment(BUYER_ID, TRADE_ID);
     await service.confirmPayment(SELLER_ID, TRADE_ID);
@@ -1133,6 +1150,7 @@ describe('P0-6 TradeService', () => {
 
   it('admin confirm-non-payment rematchCount < max → BuyOrder MATCHING', async () => {
     store.trades.get(TRADE_ID)!.status = TradeStatus.PAYMENT_TIMEOUT;
+    expect(store.buyOrders.get(BUY_ORDER_ID)?.rematchCount).toBe(0);
     await service.confirmNonPayment('admin-1', TRADE_ID, {
       reason: '미입금',
     });
@@ -1140,6 +1158,7 @@ describe('P0-6 TradeService', () => {
     expect(store.buyOrders.get(BUY_ORDER_ID)?.status).toBe(
       BuyOrderStatus.MATCHING,
     );
+    expect(store.buyOrders.get(BUY_ORDER_ID)?.rematchCount).toBe(1);
   });
 
   it('admin confirm-non-payment rematchCount >= max → BuyOrder CANCELLED', async () => {

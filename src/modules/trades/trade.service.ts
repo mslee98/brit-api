@@ -436,6 +436,17 @@ export class TradeService {
         throw TradeDomainException.invalidStatus();
       }
 
+      // 쌍방취소가 시작되면 status는 WAITING_SELLER_CONFIRMATION을 유지한다.
+      // confirm만으로 코인이 나가면 환불 합의와 충돌한다 (B2).
+      const cancellationRequested = await this.findEvent(
+        manager,
+        trade.id,
+        TradeEventCode.CANCELLATION_REQUESTED,
+      );
+      if (cancellationRequested) {
+        throw TradeDomainException.cannotConfirmDuringCancellation();
+      }
+
       const now = new Date();
       const previous = trade.status;
       trade.status = TradeStatus.COIN_TRANSFERRING;
@@ -1214,6 +1225,12 @@ export class TradeService {
     disputeId: string,
     file: Express.Multer.File,
   ): Promise<PartyDisputeMessageDto> {
+    // B10: disk write 전에 당사자·writable 검사 (비당사자 DoS/orphan 방지)
+    {
+      const preview = await this.loadDisputeWithTrade(disputeId);
+      this.assertParty(preview.trade, userId, 'PARTY');
+      this.assertDisputeWritable(preview);
+    }
     const stored = await this.disputeEvidenceStorage.saveDisputeImage(
       disputeId,
       file,
@@ -1258,6 +1275,19 @@ export class TradeService {
     disputeId: string,
     file: Express.Multer.File,
   ): Promise<AdminDisputeMessageDto> {
+    // B10: 저장 전 writable·배정 검사 (TX 밖 조회 — lock은 아래 TX에서)
+    {
+      const preview = await this.tradeDisputeRepository.findOne({
+        where: { id: disputeId },
+      });
+      if (!preview) {
+        throw TradeDomainException.disputeNotFound();
+      }
+      this.assertDisputeWritable(preview);
+      if (preview.assignedAdminUserId == null) {
+        throw TradeDomainException.disputeNotAssigned();
+      }
+    }
     const stored = await this.disputeEvidenceStorage.saveDisputeImage(
       disputeId,
       file,
@@ -1554,7 +1584,7 @@ export class TradeService {
       actorType: TradeEventActorType.SYSTEM,
       actorUserId: null,
     });
-    const completedDeepLink = `/trade?tradeId=${trade.id}`;
+    const completedDeepLink = `/transactions/detail/trade-${trade.id}`;
     const dispute = await manager.getRepository(TradeDisputeEntity).findOne({
       where: { tradeId: trade.id },
     });
@@ -1854,7 +1884,14 @@ export class TradeService {
       actorUserId: input.actorUserId,
       referenceType: NotificationReferenceType.TRADE,
       referenceId: trade.id,
-      deepLink: input.deepLink ?? `/trade?tradeId=${trade.id}`,
+      deepLink:
+        input.deepLink ??
+        (input.eventType === NotificationEventType.TRADE_COMPLETED ||
+        input.eventType === NotificationEventType.TRADE_CANCELLED ||
+        input.eventType === NotificationEventType.TRADE_EXPIRED ||
+        input.eventType === NotificationEventType.DISPUTE_RESOLVED
+          ? `/transactions/detail/trade-${trade.id}`
+          : `/trade?tradeId=${trade.id}`),
       recipientUserId,
       recipientRole: role,
       snapshot: {
@@ -1960,6 +1997,8 @@ export class TradeService {
       buyOrder.nextMatchableAt = now;
       buyOrder.matchedAt = null;
       buyOrder.cancelledAt = null;
+      // B7: rematch 상한이 실제로 누적되도록
+      buyOrder.rematchCount = (buyOrder.rematchCount ?? 0) + 1;
     } else {
       buyOrder.status = BuyOrderStatus.CANCELLED;
       buyOrder.cancelledAt = now;
@@ -2770,7 +2809,7 @@ export class TradeService {
         trade.buyerReportedPaidAt != null &&
         Date.now() - trade.buyerReportedPaidAt.getTime() <=
           PAYMENT_REPORT_WITHDRAW_WINDOW_MS,
-      canConfirmPayment: isSeller && waitingSeller,
+      canConfirmPayment: isSeller && waitingSeller && !requested,
       canCancel:
         trade.status === TradeStatus.WAITING_BUYER_PAYMENT &&
         trade.buyerReportedPaidAt === null,

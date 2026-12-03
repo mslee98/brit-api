@@ -16,6 +16,7 @@ import {
   ApiHeader,
   ApiOkResponse,
   ApiOperation,
+  ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
 
@@ -26,7 +27,6 @@ import {
   ApplyBuyOrderDto,
   CreateMarketTradeRequestDto,
   MatchBuyOrderDto,
-  MatchBuyOrderResponseDto,
   MatchingCandidatesResponseDto,
   MatchingStatusResponseDto,
   SearchMatchingCandidatesDto,
@@ -118,14 +118,22 @@ export class BuyOrderController {
   }
 
   @Post(':orderId/match')
-  @HttpCode(200)
-  @ApiOperation({ summary: '판매자 선택 및 Trade 생성' })
-  @ApiOkResponse({ type: MatchBuyOrderResponseDto })
+  @HttpCode(410)
+  @ApiOperation({
+    summary: '판매자 선택 및 Trade 생성 (폐기)',
+    deprecated: true,
+    description:
+      '판매자 수락 없이 Trade를 만들던 레거시. MATCH_ENDPOINT_RETIRED(410). Apply→Accept만 사용.',
+  })
+  @ApiResponse({
+    status: 410,
+    description: 'MATCH_ENDPOINT_RETIRED — Apply→Accept만 사용',
+  })
   match(
     @CurrentUser() user: AuthenticatedUser,
     @Param('orderId', ParseUUIDPipe) orderId: string,
     @Body() dto: MatchBuyOrderDto,
-  ): Promise<MatchBuyOrderResponseDto> {
+  ): Promise<never> {
     return this.buyOrderService.selectMatch(user.userId, orderId, dto);
   }
 

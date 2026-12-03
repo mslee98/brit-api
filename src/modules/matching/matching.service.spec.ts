@@ -3,6 +3,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource, EntityManager } from 'typeorm';
 
+import { CoinService } from '../coins/coin.service';
 import { BuyMatchType } from '../orders/domain/enums/buy-match-type.enum';
 import { BuyOrderStatus } from '../orders/domain/enums/buy-order-status.enum';
 import { SellOrderStatus } from '../orders/domain/enums/sell-order-status.enum';
@@ -186,6 +187,30 @@ describe('MatchingService (Browse+Select)', () => {
         MatchingService,
         TradeRequestReservationService,
         {
+          provide: CoinService,
+          useValue: {
+            releaseSellableInTransaction: jest.fn(
+              async (
+                _m: EntityManager,
+                params: {
+                  amount: string;
+                  allocations: Array<{
+                    coinLotId: string;
+                    availableToRelease: string;
+                  }>;
+                },
+              ) =>
+                params.allocations
+                  .filter((a) => BigInt(a.availableToRelease) > 0n)
+                  .map((a) => ({
+                    coinLotId: a.coinLotId,
+                    releasedAmount: params.amount,
+                  }))
+                  .slice(0, 1),
+            ),
+          },
+        },
+        {
           provide: NotificationService,
           useValue: {
             enqueueTradePushInTransaction: jest.fn(async () => undefined),
@@ -251,6 +276,7 @@ describe('MatchingService (Browse+Select)', () => {
                         store.sellLots.filter(
                           (lot) => lot.sellOrderId === opts.where.sellOrderId,
                         ),
+                      save: async (row: SellOrderCoinLotEntity) => row,
                     };
                   }
                   if (entity === MatchingPolicyEntity) {
@@ -535,107 +561,6 @@ describe('MatchingService (Browse+Select)', () => {
       matchingService.computeMatch('500000', '487000', 1000),
     ).toEqual({ matchType: BuyMatchType.NEAR, coinAmount: '487000' });
     expect(matchingService.computeMatch('500000', '10000', 1000)).toBeNull();
-  });
-
-  it('selectMatch Exact creates Trade', async () => {
-    seedBuy(store, {
-      id: 'buy-1',
-      buyerUserId: 'buyer',
-      amount: '500000',
-    });
-    seedSell(store, {
-      id: 'sell-1',
-      sellerUserId: 'seller',
-      remaining: '500000',
-      minimum: '100000',
-    });
-
-    const result = await matchingService.selectMatch('buyer', 'buy-1', {
-      sellOrderId: 'sell-1',
-      expectedMatchType: BuyMatchType.EXACT,
-      expectedCoinAmount: '500000',
-    });
-
-    expect(result.tradeId).toBeTruthy();
-    expect(result.match.type).toBe(BuyMatchType.EXACT);
-    expect(store.buyOrders.get('buy-1')!.status).toBe(BuyOrderStatus.MATCHED);
-    expect(store.buyOrders.get('buy-1')!.matchedCoinAmount).toBe('500000');
-    expect(store.sellOrders.get('sell-1')!.remainingCoinAmount).toBe('0');
-    expect(store.attempts[0].result).toBe(MatchingAttemptResult.MATCHED);
-  });
-
-  it('selectMatch Near uses sell remaining as trade amount', async () => {
-    seedBuy(store, {
-      id: 'buy-near',
-      buyerUserId: 'buyer',
-      amount: '500000',
-    });
-    seedSell(store, {
-      id: 'sell-near',
-      sellerUserId: 'seller',
-      remaining: '487000',
-      minimum: '100000',
-    });
-
-    const result = await matchingService.selectMatch('buyer', 'buy-near', {
-      sellOrderId: 'sell-near',
-      expectedMatchType: BuyMatchType.NEAR,
-      expectedCoinAmount: '487000',
-    });
-
-    expect(result.match).toEqual({
-      type: BuyMatchType.NEAR,
-      coinAmount: '487000',
-    });
-    expect(store.buyOrders.get('buy-near')!.matchedCoinAmount).toBe('487000');
-    expect(store.buyOrders.get('buy-near')!.matchType).toBe(BuyMatchType.NEAR);
-  });
-
-  it('selectMatch throws CANDIDATE_CHANGED on expected mismatch', async () => {
-    seedBuy(store, {
-      id: 'buy-2',
-      buyerUserId: 'buyer',
-      amount: '500000',
-    });
-    seedSell(store, {
-      id: 'sell-2',
-      sellerUserId: 'seller',
-      remaining: '500000',
-      minimum: '100000',
-    });
-
-    await expect(
-      matchingService.selectMatch('buyer', 'buy-2', {
-        sellOrderId: 'sell-2',
-        expectedMatchType: BuyMatchType.NEAR,
-        expectedCoinAmount: '500000',
-      }),
-    ).rejects.toBeInstanceOf(ConflictException);
-  });
-
-  it('selectMatch throws SELL_ORDER_UNAVAILABLE when sell already reserved', async () => {
-    seedBuy(store, {
-      id: 'buy-3',
-      buyerUserId: 'buyer',
-      amount: '500000',
-    });
-    seedSell(store, {
-      id: 'sell-3',
-      sellerUserId: 'seller',
-      remaining: '0',
-      reserved: '500000',
-      original: '500000',
-      minimum: '100000',
-      status: SellOrderStatus.FULLY_RESERVED,
-    });
-
-    await expect(
-      matchingService.selectMatch('buyer', 'buy-3', {
-        sellOrderId: 'sell-3',
-        expectedMatchType: BuyMatchType.EXACT,
-        expectedCoinAmount: '500000',
-      }),
-    ).rejects.toBeInstanceOf(ConflictException);
   });
 
   it('expireBuyOrder marks timed-out MATCHING as EXPIRED', async () => {
@@ -1161,6 +1086,55 @@ describe('MatchingService (Browse+Select)', () => {
     const res = BigInt(store.sellOrders.get('sell-rel2')!.reservedCoinAmount);
     const comp = BigInt(store.sellOrders.get('sell-rel2')!.completedCoinAmount);
     expect(rem + res + comp).toBe(original);
+  });
+
+  it('B6: release on CANCELLED sell does not resurrect OPEN', async () => {
+    const reqId = await applyExact(
+      'buy-b6-rel',
+      'sell-b6-rel',
+      'idem-b6-rel',
+    );
+    const sell = store.sellOrders.get('sell-b6-rel')!;
+    // 판매자가 remaining만 취소한 뒤 pending request가 남은 상태
+    sell.status = SellOrderStatus.CANCELLED;
+    sell.cancelledAt = new Date();
+    sell.remainingCoinAmount = '0';
+    sell.cancelledCoinAmount = '0';
+    // applyExact가 전액 reserved로 둔 상태를 유지
+    expect(BigInt(sell.reservedCoinAmount)).toBeGreaterThan(0n);
+    store.sellOrders.set(sell.id, sell);
+
+    await matchingService.rejectTradeRequest(
+      'seller',
+      reqId,
+      TradeRequestRejectionReason.OTHER,
+    );
+
+    const after = store.sellOrders.get('sell-b6-rel')!;
+    expect(after.status).toBe(SellOrderStatus.CANCELLED);
+    expect(after.remainingCoinAmount).toBe('0');
+    expect(after.reservedCoinAmount).toBe('0');
+    expect(BigInt(after.cancelledCoinAmount)).toBeGreaterThan(0n);
+  });
+
+  it('B6: accept rejects CANCELLED sell', async () => {
+    const reqId = await applyExact(
+      'buy-b6-acc',
+      'sell-b6-acc',
+      'idem-b6-acc',
+    );
+    const sell = store.sellOrders.get('sell-b6-acc')!;
+    sell.status = SellOrderStatus.CANCELLED;
+    sell.cancelledAt = new Date();
+    sell.remainingCoinAmount = '0';
+    store.sellOrders.set(sell.id, sell);
+
+    await expect(
+      matchingService.acceptTradeRequest('seller', reqId),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(store.tradeRequests.get(reqId)!.status).toBe(
+      TradeRequestStatus.PENDING_SELLER,
+    );
   });
 
   it('findExpiredPendingTradeRequestIds returns past PENDING only', async () => {

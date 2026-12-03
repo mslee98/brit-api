@@ -20,6 +20,7 @@ import { TradeRequestRejectionReason } from '../domain/enums/trade-request-rejec
 import { TradeRequestStatus } from '../domain/enums/trade-request-status.enum';
 import { TradeRequestEntity } from '../infrastructure/entities/trade-request.entity';
 
+/** Apply·레거시 /match body 공통 필드. 즉시 match 본문은 B12에서 삭제. */
 export class MatchBuyOrderDto {
   @ApiProperty({ format: 'uuid' })
   @IsString()
@@ -62,11 +63,16 @@ export class CreateMarketTradeRequestDto {
 }
 
 export class ApplyBuyOrderDto extends MatchBuyOrderDto {
+  /**
+   * B8: 클라이언트 값은 무시한다. 공개 Apply는 항상 MATCHING.
+   * MARKET는 `POST /buy-orders/market-request`만 서버에서 설정.
+   * @deprecated 하위 호환용. 전송해도 반영되지 않음.
+   */
   @ApiPropertyOptional({
     enum: TradeRequestOrigin,
-    default: TradeRequestOrigin.MATCHING,
+    deprecated: true,
     description:
-      'MARKET이면 거절·만료·취소 시 BuyOrder를 CANCELLED로 닫는다 (MATCHING 탐색 복귀 없음)',
+      '무시됨(B8). Apply는 MATCHING, 거래소는 market-request가 MARKET을 서버 설정.',
   })
   @IsOptional()
   @IsEnum(TradeRequestOrigin)
@@ -81,6 +87,7 @@ export class MatchResultDto {
   coinAmount!: string;
 }
 
+/** @deprecated 레거시 /match 응답. B12 이후 본문 없음·HTTP 410만. 타입 잔존은 호환용. */
 export class MatchBuyOrderResponseDto {
   @ApiProperty()
   buyOrderId!: string;
