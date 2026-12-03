@@ -13,6 +13,7 @@ import {
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
+  ApiOkResponse,
   ApiOperation,
   ApiTags,
 } from '@nestjs/swagger';
@@ -30,6 +31,7 @@ import { AssignPartnerMemberDto } from './dto/assign-partner-member.dto';
 import { CreatePartnerClientDto } from './dto/create-partner-client.dto';
 import { CreatePartnerDto } from './dto/create-partner.dto';
 import { CreatePartnerFeePolicyDto } from './dto/create-partner-fee-policy.dto';
+import { AdminUserPartnerLinkDto } from './dto/admin-user-partner-link.dto';
 import {
   CreatePartnerAssetDto,
   CreateUserPartnerLinkDto,
@@ -43,6 +45,7 @@ import { UpdatePartnerClientDto } from './dto/update-partner-client.dto';
 import { UpdatePartnerDto } from './dto/update-partner.dto';
 import { UpdatePartnerMemberDto } from './dto/update-partner-member.dto';
 import { UpdatePartnerCreditLimitDto } from './dto/partner-wallet.dto';
+import { SearchPartnerExchangesDto } from './dto/search-partner-exchanges.dto';
 import { PartnerClientsService } from './partner-clients.service';
 import { PartnerExchangeService } from './partner-exchange.service';
 import { PartnerFeePoliciesService } from './partner-fee-policies.service';
@@ -297,6 +300,24 @@ export class AdminPartnersController {
     @Body() body: CreatePartnerAssetDto,
   ) {
     return this.partnerExchangeService.createAsset(partnerId, body);
+  }
+
+  @Get(':partnerId/exchanges')
+  @ApiOperation({ summary: '업체 전환(CHARGE/REDEEM) 목록' })
+  listExchanges(
+    @Param('partnerId', ParseUUIDPipe) partnerId: string,
+    @Query() query: SearchPartnerExchangesDto,
+  ) {
+    return this.partnerPortalService.listExchanges(partnerId, query);
+  }
+
+  @Get(':partnerId/user-links')
+  @ApiOperation({
+    summary: '업체 ↔ 최종 사용자 연결 목록 (ACTIVE+UNLINKED)',
+  })
+  @ApiOkResponse({ type: [AdminUserPartnerLinkDto] })
+  listUserLinks(@Param('partnerId', ParseUUIDPipe) partnerId: string) {
+    return this.partnerExchangeService.listLinksForAdminByPartner(partnerId);
   }
 
   @Post(':partnerId/user-links')

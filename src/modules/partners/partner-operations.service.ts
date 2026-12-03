@@ -8,14 +8,12 @@ import {
   decryptAccountNumber,
   encryptAccountNumber,
 } from '../../common/utils/account-crypto.util';
-import { PartnerClientEnvironment } from './domain/enums/partner-client-environment.enum';
 import { PartnerClientProcessingModel } from './domain/enums/partner-client-processing-model.enum';
 import { PartnerClientSecretStatus } from './domain/enums/partner-client-secret-status.enum';
 import { PartnerClientSecretType } from './domain/enums/partner-client-secret-type.enum';
 import { PartnerExchangeAttemptResult } from './domain/enums/partner-exchange-attempt-result.enum';
 import { PartnerExchangeAttemptType } from './domain/enums/partner-exchange-attempt-type.enum';
 import { PartnerExchangeStatus } from './domain/enums/partner-exchange-status.enum';
-import { PartnerExchangeType } from './domain/enums/partner-exchange-type.enum';
 import { PartnerExternalResultStatus } from './domain/enums/partner-external-result-status.enum';
 import { PartnerDomainException } from './exceptions/partner.exceptions';
 import { PartnerAssetEntity } from './infrastructure/entities/partner-asset.entity';
@@ -37,6 +35,11 @@ import {
   isTerminalExternalResult,
   mergeExternalResultStatus,
 } from './utils/partner-external-result.util';
+import {
+  evaluatePartnerOperationExecutable,
+  isOutboundMutationPaused,
+  OUTBOUND_MUTATION_PAUSED_REASON,
+} from './utils/partner-production-exchange-gate.util';
 
 export type StartPartnerCreditResult = {
   exchangeId: string;
@@ -107,18 +110,10 @@ export class PartnerOperationsService {
       operation === 'CREDIT'
         ? PartnerExchangeAttemptType.CREDIT
         : PartnerExchangeAttemptType.DEBIT;
-    const expectedExchangeType =
-      operation === 'CREDIT'
-        ? PartnerExchangeType.CHARGE
-        : PartnerExchangeType.REDEEM;
-    const productionSkipReason =
-      operation === 'CREDIT'
-        ? 'PRODUCTION_CREDIT_DISABLED'
-        : 'PRODUCTION_DEBIT_DISABLED';
-
     const prepared = await this.dataSource.transaction(async (manager) => {
       const exchangeRepo = manager.getRepository(PartnerExchangeEntity);
       const attemptRepo = manager.getRepository(PartnerExchangeAttemptEntity);
+      const intentRepo = manager.getRepository(PartnerPaymentIntentEntity);
 
       const exchange = await exchangeRepo.findOne({
         where: { id: exchangeId },
@@ -126,14 +121,6 @@ export class PartnerOperationsService {
       });
       if (!exchange) {
         throw PartnerDomainException.exchangeNotFound();
-      }
-
-      if (exchange.exchangeType !== expectedExchangeType) {
-        return {
-          kind: 'skip' as const,
-          exchange,
-          reason: 'EXCHANGE_TYPE_MISMATCH',
-        };
       }
 
       if (
@@ -145,18 +132,6 @@ export class PartnerOperationsService {
           kind: 'skip' as const,
           exchange,
           reason: 'ALREADY_IN_FLIGHT_OR_DONE',
-        };
-      }
-
-      if (
-        exchange.status !== PartnerExchangeStatus.ASSET_LOCKED ||
-        exchange.externalResultStatus !==
-          PartnerExternalResultStatus.NOT_REQUESTED
-      ) {
-        return {
-          kind: 'skip' as const,
-          exchange,
-          reason: 'NOT_ELIGIBLE',
         };
       }
 
@@ -189,11 +164,47 @@ export class PartnerOperationsService {
         };
       }
 
-      if (client.environment !== PartnerClientEnvironment.SANDBOX) {
+      const paymentIntent = await intentRepo.findOne({
+        where: { partnerExchangeId: exchange.id },
+      });
+
+      // Gate 3: 출시 플래그 재검사 없음 — Intent·승인·Hold·타입 무결성
+      const executable = evaluatePartnerOperationExecutable({
+        exchange: {
+          id: exchange.id,
+          partnerId: exchange.partnerId,
+          partnerClientId: exchange.partnerClientId,
+          exchangeType: exchange.exchangeType,
+          status: exchange.status,
+          externalResultStatus: exchange.externalResultStatus,
+        },
+        intent: paymentIntent
+          ? {
+              partnerExchangeId: paymentIntent.partnerExchangeId,
+              partnerId: paymentIntent.partnerId,
+              partnerClientId: paymentIntent.partnerClientId,
+              authorizedUserId: paymentIntent.authorizedUserId,
+              authorizedAt: paymentIntent.authorizedAt,
+              status: paymentIntent.status,
+            }
+          : null,
+        client: { id: client.id, partnerId: client.partnerId },
+        operation,
+      });
+      if (!executable.ok) {
         return {
           kind: 'skip' as const,
           exchange,
-          reason: productionSkipReason,
+          reason: executable.reason,
+        };
+      }
+
+      // 긴급 중단: 미호출 CREDIT/DEBIT만 보류 (STATUS·settle과 분리)
+      if (isOutboundMutationPaused(this.configService)) {
+        return {
+          kind: 'skip' as const,
+          exchange,
+          reason: OUTBOUND_MUTATION_PAUSED_REASON,
         };
       }
 
@@ -253,12 +264,6 @@ export class PartnerOperationsService {
       const asset = await manager.getRepository(PartnerAssetEntity).findOne({
         where: { id: exchange.partnerAssetId },
       });
-      const intent = await manager
-        .getRepository(PartnerPaymentIntentEntity)
-        .findOne({
-          where: { partnerExchangeId: exchange.id },
-        });
-
       const maxNo = await attemptRepo
         .createQueryBuilder('a')
         .select('COALESCE(MAX(a.attempt_no), 0)', 'max')
@@ -274,8 +279,8 @@ export class PartnerOperationsService {
         partnerUserKey: link?.partnerUserKey ?? '',
         amount: exchange.amount,
         assetCode: asset?.assetCode ?? '',
-        externalOrderId: intent?.externalOrderId ?? null,
-        intentId: intent?.id ?? null,
+        externalOrderId: paymentIntent?.externalOrderId ?? null,
+        intentId: paymentIntent?.id ?? null,
       };
       const rawBody = JSON.stringify(bodyObj);
       const requestHash = hashOperationsRequestBody(rawBody);

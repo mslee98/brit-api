@@ -1,7 +1,5 @@
 import { PartnerClientEnvironment } from '../domain/enums/partner-client-environment.enum';
-
-const PRIVATE_HOST_RE =
-  /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.|0\.0\.0\.0|::1|\[::1\])/i;
+import { isForbiddenProductionHost } from './partner-private-host.util';
 
 /**
  * Webhook URL SSRF 가드.
@@ -26,7 +24,7 @@ export function assertSafeWebhookUrl(
     if (url.protocol !== 'https:') {
       throw new Error('WEBHOOK_URL_HTTPS_REQUIRED');
     }
-    if (PRIVATE_HOST_RE.test(url.hostname)) {
+    if (isForbiddenProductionHost(url.hostname)) {
       throw new Error('WEBHOOK_URL_PRIVATE_HOST_FORBIDDEN');
     }
   } else {

@@ -1,3 +1,4 @@
+import { ConfigService } from '@nestjs/config';
 import { DataSource } from 'typeorm';
 
 import { PartnerExchangeJobStatus } from './domain/enums/partner-exchange-job-status.enum';
@@ -11,6 +12,7 @@ import { PartnerChargeSettlementService } from './partner-charge-settlement.serv
 import { PartnerExchangeJobsService } from './partner-exchange-jobs.service';
 import { PartnerExchangeJobsWorker } from './partner-exchange-jobs.worker';
 import { PartnerOperationsService } from './partner-operations.service';
+import { OUTBOUND_MUTATION_PAUSED_REASON } from './utils/partner-production-exchange-gate.util';
 
 describe('PartnerExchangeJobsWorker', () => {
   const exchangeId = 'ex-1';
@@ -36,6 +38,8 @@ describe('PartnerExchangeJobsWorker', () => {
   };
   let exchangeRepo: { findOne: jest.Mock; findOneOrFail: jest.Mock };
   let attemptRepo: { find: jest.Mock };
+  let jobRepo: { update: jest.Mock };
+  let configService: { get: jest.Mock };
 
   beforeEach(() => {
     exchangeRepo = {
@@ -44,6 +48,12 @@ describe('PartnerExchangeJobsWorker', () => {
     };
     attemptRepo = {
       find: jest.fn().mockResolvedValue([]),
+    };
+    jobRepo = {
+      update: jest.fn().mockResolvedValue({ affected: 0 }),
+    };
+    configService = {
+      get: jest.fn().mockReturnValue(undefined),
     };
 
     dataSource = {
@@ -72,6 +82,9 @@ describe('PartnerExchangeJobsWorker', () => {
         }
         if (entity === PartnerExchangeEntity) {
           return exchangeRepo;
+        }
+        if (entity === PartnerExchangeJobEntity) {
+          return jobRepo;
         }
         return {};
       }),
@@ -126,6 +139,13 @@ describe('PartnerExchangeJobsWorker', () => {
       jobsService as unknown as PartnerExchangeJobsService,
       operationsService as unknown as PartnerOperationsService,
       chargeSettlementService as unknown as PartnerChargeSettlementService,
+      configService as unknown as ConfigService,
+      {
+        notifyPartnerReconRequired: jest.fn().mockResolvedValue(undefined),
+      } as never,
+      {
+        findActiveAdminUserIds: jest.fn().mockResolvedValue(['admin-1']),
+      } as never,
     );
   });
 
@@ -292,5 +312,59 @@ describe('PartnerExchangeJobsWorker', () => {
     );
     expect(operationsService.startPartnerDebit).not.toHaveBeenCalled();
     expect(operationsService.startPartnerCredit).not.toHaveBeenCalled();
+  });
+
+  it('OUTBOUND_MUTATION_PAUSED skip → Job PAUSED (STATUS_SYNC 전환 없음)', async () => {
+    exchangeRepo.findOne.mockResolvedValue({
+      id: exchangeId,
+      status: PartnerExchangeStatus.ASSET_LOCKED,
+      externalResultStatus: PartnerExternalResultStatus.NOT_REQUESTED,
+    });
+    attemptRepo.find.mockResolvedValue([]);
+    operationsService.startPartnerCredit.mockResolvedValue({
+      exchangeId,
+      status: PartnerExchangeStatus.ASSET_LOCKED,
+      externalResultStatus: PartnerExternalResultStatus.NOT_REQUESTED,
+      partnerTransactionId: null,
+      skipped: true,
+      skipReason: OUTBOUND_MUTATION_PAUSED_REASON,
+      settledStatus: null,
+    });
+
+    await worker.processBatch();
+
+    expect(jobsService.reschedule).toHaveBeenCalledWith(
+      jobId,
+      expect.any(String),
+      expect.any(String),
+      expect.objectContaining({
+        jobType: PartnerExchangeJobType.CREDIT,
+        status: PartnerExchangeJobStatus.PAUSED,
+        lastErrorCode: OUTBOUND_MUTATION_PAUSED_REASON,
+      }),
+    );
+  });
+
+  it('긴급중단 OFF면 PAUSED job을 PENDING으로 복귀한다', async () => {
+    exchangeRepo.findOne.mockResolvedValue({
+      id: exchangeId,
+      status: PartnerExchangeStatus.ASSET_LOCKED,
+      externalResultStatus: PartnerExternalResultStatus.NOT_REQUESTED,
+    });
+    attemptRepo.find.mockResolvedValue([]);
+    configService.get.mockReturnValue(undefined);
+
+    await worker.processBatch();
+
+    expect(jobRepo.update).toHaveBeenCalledWith(
+      {
+        status: PartnerExchangeJobStatus.PAUSED,
+        lastErrorCode: OUTBOUND_MUTATION_PAUSED_REASON,
+      },
+      expect.objectContaining({
+        status: PartnerExchangeJobStatus.PENDING,
+        lastErrorCode: null,
+      }),
+    );
   });
 });

@@ -764,6 +764,53 @@ describe('PartnerExchangeService flow', () => {
       expect(await service.listLinksForUser(userId)).toEqual([]);
     });
 
+    it('Admin: 사용자 기준 ACTIVE+UNLINKED를 마스킹해 반환한다', async () => {
+      await service.unlinkUser(partnerId, linkId);
+      const listed = await service.listLinksForAdminByUser(userId);
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({
+        linkId,
+        userId,
+        partnerId,
+        partnerName: '에이샵',
+        partnerCode: 'SHOP_A',
+        partnerUserKeyMasked: 'A-**3',
+        status: UserPartnerLinkStatus.UNLINKED,
+        unlinkedAt: expect.any(String),
+      });
+    });
+
+    it('Admin: 업체 기준 목록에 사용자 요약을 붙인다', async () => {
+      const link = links.get(linkId)!;
+      link.user = {
+        id: userId,
+        loginId: 'minsu_park',
+        profile: { name: '박민수' },
+      } as UserPartnerLinkEntity['user'];
+
+      const listed = await service.listLinksForAdminByPartner(partnerId);
+      expect(listed).toEqual([
+        expect.objectContaining({
+          linkId,
+          userId,
+          userLoginId: 'minsu_park',
+          userName: '박민수',
+          partnerUserKeyMasked: 'A-**3',
+          status: UserPartnerLinkStatus.ACTIVE,
+          unlinkedAt: null,
+        }),
+      ]);
+    });
+
+    it('Admin: 연결 없으면 빈 배열, 없는 업체는 notFound', async () => {
+      expect(await service.listLinksForAdminByUser('user-none')).toEqual([]);
+      await expect(
+        service.listLinksForAdminByPartner('partner-missing'),
+      ).rejects.toMatchObject({
+        response: { code: 'PARTNER_NOT_FOUND' },
+      });
+    });
+
     it('B2: PAYMENT_PROCESSING Intent가 있으면 연결 해제를 거절한다', async () => {
       intents.set('intent-1', {
         id: 'intent-1',

@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Interval } from '@nestjs/schedule';
 import { hostname } from 'os';
 import { randomUUID } from 'crypto';
@@ -18,10 +19,16 @@ import { PartnerExternalResultStatus } from './domain/enums/partner-external-res
 import { PartnerExchangeAttemptEntity } from './infrastructure/entities/partner-exchange-attempt.entity';
 import { PartnerExchangeEntity } from './infrastructure/entities/partner-exchange.entity';
 import { PartnerExchangeJobEntity } from './infrastructure/entities/partner-exchange-job.entity';
+import { NotificationService } from '../notifications/notification.service';
+import { UserService } from '../users/user.service';
 import { PartnerChargeSettlementService } from './partner-charge-settlement.service';
 import { PartnerExchangeJobsService } from './partner-exchange-jobs.service';
 import { PartnerOperationsService } from './partner-operations.service';
 import { isTerminalExternalResult } from './utils/partner-external-result.util';
+import {
+  isOutboundMutationPaused,
+  OUTBOUND_MUTATION_PAUSED_REASON,
+} from './utils/partner-production-exchange-gate.util';
 
 type ClaimedJob = {
   job: PartnerExchangeJobEntity;
@@ -34,6 +41,8 @@ type PartnerExchangeJobOutcome = {
   status: PartnerExchangeStatus;
   externalResultStatus: PartnerExternalResultStatus;
   settledStatus: PartnerExchangeStatus | null;
+  skipped?: boolean;
+  skipReason?: string | null;
 };
 
 /**
@@ -53,6 +62,9 @@ export class PartnerExchangeJobsWorker {
     private readonly jobsService: PartnerExchangeJobsService,
     private readonly operationsService: PartnerOperationsService,
     private readonly chargeSettlementService: PartnerChargeSettlementService,
+    private readonly configService: ConfigService,
+    private readonly notificationService: NotificationService,
+    private readonly userService: UserService,
   ) {}
 
   @Interval(PARTNER_EXCHANGE_JOB_INTERVAL_MS)
@@ -62,6 +74,7 @@ export class PartnerExchangeJobsWorker {
     }
     this.isRunning = true;
     try {
+      await this.resumePausedJobsIfUnpaused();
       const claimed = await this.claimPendingBatch();
       for (const item of claimed) {
         try {
@@ -239,6 +252,8 @@ export class PartnerExchangeJobsWorker {
         status: result.status,
         externalResultStatus: result.externalResultStatus,
         settledStatus: result.settledStatus ?? null,
+        skipped: result.skipped,
+        skipReason: result.skipReason,
       };
     } else if (action === 'DEBIT') {
       const result = await this.operationsService.startPartnerDebit(
@@ -248,6 +263,8 @@ export class PartnerExchangeJobsWorker {
         status: result.status,
         externalResultStatus: result.externalResultStatus,
         settledStatus: result.settledStatus ?? null,
+        skipped: result.skipped,
+        skipReason: result.skipReason,
       };
     } else if (action === 'STATUS') {
       const result = await this.operationsService.syncPartnerResult(
@@ -257,6 +274,8 @@ export class PartnerExchangeJobsWorker {
         status: result.status,
         externalResultStatus: result.externalResultStatus,
         settledStatus: result.settledStatus ?? null,
+        skipped: result.skipped,
+        skipReason: result.skipReason,
       };
 
       // ASSET_LOCKED + NOT_REQUESTED 만 최초 mutation 재시도
@@ -273,6 +292,8 @@ export class PartnerExchangeJobsWorker {
             status: debit.status,
             externalResultStatus: debit.externalResultStatus,
             settledStatus: debit.settledStatus ?? null,
+            skipped: debit.skipped,
+            skipReason: debit.skipReason,
           };
         } else if (item.job.jobType === PartnerExchangeJobType.CREDIT) {
           const credit = await this.operationsService.startPartnerCredit(
@@ -282,12 +303,34 @@ export class PartnerExchangeJobsWorker {
             status: credit.status,
             externalResultStatus: credit.externalResultStatus,
             settledStatus: credit.settledStatus ?? null,
+            skipped: credit.skipped,
+            skipReason: credit.skipReason,
           };
         }
       }
     }
 
     await this.finishAfterOutcome(item, outcome);
+  }
+
+  /** 긴급중단 OFF면 PAUSED job을 PENDING으로 복귀 (STATUS_SYNC 루프 없음) */
+  private async resumePausedJobsIfUnpaused(): Promise<void> {
+    if (isOutboundMutationPaused(this.configService)) {
+      return;
+    }
+    await this.dataSource.getRepository(PartnerExchangeJobEntity).update(
+      {
+        status: PartnerExchangeJobStatus.PAUSED,
+        lastErrorCode: OUTBOUND_MUTATION_PAUSED_REASON,
+      },
+      {
+        status: PartnerExchangeJobStatus.PENDING,
+        nextRunAt: new Date(),
+        lastErrorCode: null,
+        lockedBy: null,
+        leaseExpiresAt: null,
+      },
+    );
   }
 
   private decideAction(
@@ -343,6 +386,29 @@ export class PartnerExchangeJobsWorker {
       return;
     }
 
+    // 긴급 중단: 미호출 CREDIT/DEBIT — STATUS_SYNC 루프 없이 PAUSED
+    if (
+      outcome.skipped &&
+      outcome.skipReason === OUTBOUND_MUTATION_PAUSED_REASON
+    ) {
+      const mutationType =
+        item.job.jobType === PartnerExchangeJobType.DEBIT
+          ? PartnerExchangeJobType.DEBIT
+          : PartnerExchangeJobType.CREDIT;
+      await this.jobsService.reschedule(
+        item.job.id,
+        item.lockedBy,
+        item.fenceToken,
+        {
+          jobType: mutationType,
+          status: PartnerExchangeJobStatus.PAUSED,
+          delayMs: 24 * 60 * 60 * 1000,
+          lastErrorCode: OUTBOUND_MUTATION_PAUSED_REASON,
+        },
+      );
+      return;
+    }
+
     // settle이 예약·증거 불변식 위반으로 RECON을 남긴 경우 — 자동 FAILED 금지·운영 조사
     const settleMarkedRecon =
       outcome.status === PartnerExchangeStatus.RECONCILIATION_REQUIRED ||
@@ -367,7 +433,7 @@ export class PartnerExchangeJobsWorker {
       !isTerminalExternalResult(outcome.externalResultStatus);
 
     if (needsRecon) {
-      await this.dataSource
+      const updateResult = await this.dataSource
         .getRepository(PartnerExchangeEntity)
         .createQueryBuilder()
         .update(PartnerExchangeEntity)
@@ -380,6 +446,10 @@ export class PartnerExchangeJobsWorker {
           ],
         })
         .execute();
+
+      if ((updateResult.affected ?? 0) > 0) {
+        await this.notifyReconRequired(item.job.partnerExchangeId);
+      }
 
       await this.jobsService.reschedule(
         item.job.id,
@@ -406,6 +476,32 @@ export class PartnerExchangeJobsWorker {
         lastErrorCode: this.errorCodeFor(outcome.externalResultStatus),
       },
     );
+  }
+
+  private async notifyReconRequired(exchangeId: string): Promise<void> {
+    try {
+      const exchange = await this.dataSource
+        .getRepository(PartnerExchangeEntity)
+        .findOne({
+          where: { id: exchangeId },
+          select: ['id', 'partnerId'],
+        });
+      if (!exchange) {
+        return;
+      }
+      const adminIds = await this.userService.findActiveAdminUserIds();
+      await this.notificationService.notifyPartnerReconRequired({
+        partnerId: exchange.partnerId,
+        exchangeId: exchange.id,
+        recipientUserIds: adminIds,
+      });
+    } catch (error) {
+      this.logger.warn(
+        `recon notify failed exchange=${exchangeId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
 
   private errorCodeFor(

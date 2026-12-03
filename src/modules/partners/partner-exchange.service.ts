@@ -16,6 +16,7 @@ import { PartnerFeeTarget } from './domain/enums/partner-fee-target.enum';
 import { PartnerPaymentIntentStatus } from './domain/enums/partner-payment-intent-status.enum';
 import { PartnerStatus } from './domain/enums/partner-status.enum';
 import { UserPartnerLinkStatus } from './domain/enums/user-partner-link-status.enum';
+import { AdminUserPartnerLinkDto } from './dto/admin-user-partner-link.dto';
 import {
   CreatePartnerAssetDto,
   CreateUserPartnerLinkDto,
@@ -241,6 +242,61 @@ export class PartnerExchangeService {
       status: link.status,
       linkedAt: link.linkedAt.toISOString(),
     }));
+  }
+
+  /** Admin — 사용자 기준 ACTIVE+UNLINKED 연결 */
+  async listLinksForAdminByUser(
+    userId: string,
+  ): Promise<AdminUserPartnerLinkDto[]> {
+    const links = await this.linkRepository.find({
+      where: { userId },
+      relations: { partner: true },
+      order: { linkedAt: 'DESC' },
+    });
+    return links.map((link) => this.toAdminLinkDto(link));
+  }
+
+  /** Admin — 업체 기준 ACTIVE+UNLINKED 연결 (+ 사용자 요약) */
+  async listLinksForAdminByPartner(
+    partnerId: string,
+  ): Promise<AdminUserPartnerLinkDto[]> {
+    const partner = await this.partnerRepository.findOne({
+      where: { id: partnerId },
+    });
+    if (!partner) {
+      throw PartnerDomainException.notFound();
+    }
+
+    const links = await this.linkRepository.find({
+      where: { partnerId },
+      relations: { partner: true, user: { profile: true } },
+      order: { linkedAt: 'DESC' },
+    });
+    return links.map((link) =>
+      this.toAdminLinkDto(link, {
+        userLoginId: link.user?.loginId ?? null,
+        userName: link.user?.profile?.name ?? null,
+      }),
+    );
+  }
+
+  private toAdminLinkDto(
+    link: UserPartnerLinkEntity,
+    userSummary?: { userLoginId: string | null; userName: string | null },
+  ): AdminUserPartnerLinkDto {
+    return {
+      linkId: link.id,
+      userId: link.userId,
+      userLoginId: userSummary?.userLoginId ?? null,
+      userName: userSummary?.userName ?? null,
+      partnerId: link.partnerId,
+      partnerCode: link.partner?.code ?? '',
+      partnerName: link.partner?.name ?? '',
+      partnerUserKeyMasked: maskPartnerUserKey(link.partnerUserKey),
+      status: link.status,
+      linkedAt: link.linkedAt.toISOString(),
+      unlinkedAt: link.unlinkedAt?.toISOString() ?? null,
+    };
   }
 
   /** B2 — 본인 소유 연결만 해제 */

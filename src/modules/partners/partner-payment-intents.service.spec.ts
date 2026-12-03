@@ -63,6 +63,7 @@ function memoryRepo(store: Map<string, Row>) {
         setData?: Record<string, unknown>;
         id?: string;
         requireNullAmount?: boolean;
+        requireStatus?: string;
       } = {};
       const qb = {
         update: () => qb,
@@ -74,15 +75,21 @@ function memoryRepo(store: Map<string, Row>) {
           state.id = params.id;
           return qb;
         },
-        andWhere: (sql: string) => {
+        andWhere: (sql: string, params?: { status?: string }) => {
           if (sql.includes('amount IS NULL') || sql.includes('amount_locked_at')) {
             state.requireNullAmount = true;
+          }
+          if (params?.status != null) {
+            state.requireStatus = params.status;
           }
           return qb;
         },
         execute: async () => {
           const row = state.id ? store.get(state.id) : undefined;
           if (!row || !state.setData) return { affected: 0 };
+          if (state.requireStatus && row.status !== state.requireStatus) {
+            return { affected: 0 };
+          }
           if (
             state.requireNullAmount &&
             (row.amount != null || row.amountLockedAt != null)
@@ -106,6 +113,7 @@ describe('PartnerPaymentIntentsService', () => {
   const origin = 'http://localhost:5176';
 
   let service: PartnerPaymentIntentsService;
+  let configEnv: Record<string, string | undefined>;
   let intents: Map<string, Row>;
   let links: Map<string, Row>;
   let clients: Map<string, Row>;
@@ -115,6 +123,9 @@ describe('PartnerPaymentIntentsService', () => {
   let getWalletMock: jest.Mock;
 
   beforeEach(async () => {
+    configEnv = {
+      BRIT_EMBED_BASE_URL: 'http://localhost:5173',
+    };
     intents = new Map();
     links = new Map();
     clients = new Map<string, Row>([
@@ -263,8 +274,7 @@ describe('PartnerPaymentIntentsService', () => {
         {
           provide: ConfigService,
           useValue: {
-            get: (key: string) =>
-              key === 'BRIT_EMBED_BASE_URL' ? 'http://localhost:5173' : undefined,
+            get: (key: string) => configEnv[key],
           },
         },
       ],
@@ -403,6 +413,84 @@ describe('PartnerPaymentIntentsService', () => {
       service.authorize(created.intentId, userId, { pin: '123456' }),
     ).rejects.toMatchObject({
       response: { code: 'PARTNER_PAYMENT_INTENT_NOT_AUTHORIZABLE' },
+    });
+  });
+
+  it('B3: retries hold from stuck USER_AUTHORIZED without double claim', async () => {
+    const created = await service.create(partnerId, clientId, {
+      externalOrderId: 'shop-order-stuck-auth',
+      partnerUserKey: 'A-123',
+      amount: '10000',
+      returnOrigin: origin,
+    });
+    const row = intents.get(created.intentId)!;
+    row.status = PartnerPaymentIntentStatus.USER_AUTHORIZED;
+    row.authorizedUserId = userId;
+    row.authorizedAt = new Date();
+    row.partnerExchangeId = null;
+
+    const result = await service.authorize(created.intentId, userId, {
+      pin: '123456',
+    });
+    expect(beginChargeLockMock).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe(PartnerPaymentIntentStatus.PAYMENT_PROCESSING);
+    expect(intents.get(created.intentId)?.status).toBe(
+      PartnerPaymentIntentStatus.PAYMENT_PROCESSING,
+    );
+  });
+
+  it('B3: expires stuck USER_AUTHORIZED after TTL', async () => {
+    const created = await service.create(partnerId, clientId, {
+      externalOrderId: 'shop-order-stuck-expire',
+      partnerUserKey: 'A-123',
+      amount: '10000',
+      returnOrigin: origin,
+    });
+    const row = intents.get(created.intentId)!;
+    row.status = PartnerPaymentIntentStatus.USER_AUTHORIZED;
+    row.authorizedUserId = userId;
+    row.authorizedAt = new Date();
+    row.partnerExchangeId = null;
+    row.expiresAt = new Date(Date.now() - 1000);
+
+    const view = await service.getForEmbed(created.intentId, userId);
+    expect(view.status).toBe(PartnerPaymentIntentStatus.EXPIRED);
+  });
+
+  it('B4: embed get/status/cancel require active link owner', async () => {
+    const created = await service.create(partnerId, clientId, {
+      externalOrderId: 'shop-order-owner',
+      partnerUserKey: 'A-123',
+      amount: '10000',
+      returnOrigin: origin,
+    });
+
+    await expect(
+      service.getForEmbed(created.intentId, 'other-user'),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_PAYMENT_INTENT_USER_MISMATCH' },
+    });
+    await expect(
+      service.statusForEmbed(created.intentId, 'other-user'),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_PAYMENT_INTENT_USER_MISMATCH' },
+    });
+    await expect(
+      service.cancel(created.intentId, 'other-user'),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_PAYMENT_INTENT_USER_MISMATCH' },
+    });
+
+    links.clear();
+    await expect(
+      service.getForEmbed(created.intentId, userId),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_PAYMENT_INTENT_NOT_FOUND' },
+    });
+    await expect(
+      service.cancel(created.intentId, userId),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_PAYMENT_INTENT_NOT_FOUND' },
     });
   });
 
@@ -698,5 +786,67 @@ describe('PartnerPaymentIntentsService', () => {
       response: { code: 'PARTNER_REDEEM_NOT_ENABLED' },
     });
     expect(beginRedeemHoldMock).not.toHaveBeenCalled();
+  });
+
+  it('Production Client는 신규 CHARGE create·authorize를 거절한다(MS 잠금 고착 방지)', async () => {
+    clients.set(clientId, {
+      id: clientId,
+      partnerId,
+      environment: PartnerClientEnvironment.PRODUCTION,
+    });
+
+    await expect(
+      service.create(partnerId, clientId, {
+        externalOrderId: 'charge-prod-blocked',
+        partnerUserKey: 'A-123',
+        amount: '10000',
+        returnOrigin: origin,
+      }),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_CHARGE_NOT_ENABLED' },
+    });
+
+    clients.set(clientId, {
+      id: clientId,
+      partnerId,
+      environment: PartnerClientEnvironment.SANDBOX,
+    });
+    const created = await service.create(partnerId, clientId, {
+      externalOrderId: 'charge-prod-auth-block',
+      partnerUserKey: 'A-123',
+      amount: '10000',
+      returnOrigin: origin,
+    });
+    clients.set(clientId, {
+      id: clientId,
+      partnerId,
+      environment: PartnerClientEnvironment.PRODUCTION,
+    });
+
+    const embed = await service.getForEmbed(created.intentId, userId);
+    expect(embed.canAuthorize).toBe(false);
+    expect(embed.blockReason).toMatch(/충전/);
+
+    await expect(
+      service.authorize(created.intentId, userId, { pin: '123456' }),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_CHARGE_NOT_ENABLED' },
+    });
+    expect(beginChargeLockMock).not.toHaveBeenCalled();
+  });
+
+  it('긴급중단 ON이면 Sandbox도 신규 create를 거절한다', async () => {
+    configEnv.PARTNER_OUTBOUND_MUTATION_PAUSED = 'true';
+
+    await expect(
+      service.create(partnerId, clientId, {
+        externalOrderId: 'charge-outbound-paused',
+        partnerUserKey: 'A-123',
+        amount: '10000',
+        returnOrigin: origin,
+      }),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_OUTBOUND_MUTATION_PAUSED' },
+    });
   });
 });

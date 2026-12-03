@@ -6,7 +6,6 @@ import { Repository } from 'typeorm';
 import { CoinService } from '../coins/coin.service';
 import { UserStatus } from '../users/domain/enums/user-status.enum';
 import { UserService } from '../users/user.service';
-import { PartnerClientEnvironment } from './domain/enums/partner-client-environment.enum';
 import { PartnerClientScopeCode } from './domain/enums/partner-client-scope-code.enum';
 import { PartnerExchangeType } from './domain/enums/partner-exchange-type.enum';
 import { PartnerFeeTarget } from './domain/enums/partner-fee-target.enum';
@@ -34,6 +33,10 @@ import { PartnerExchangeService } from './partner-exchange.service';
 import { PartnerFeePoliciesService } from './partner-fee-policies.service';
 import { calculateTotalFee } from './utils/partner-fee.util';
 import { maskPartnerUserKey } from './utils/mask-partner-user-key';
+import {
+  isOutboundMutationPaused,
+  isPartnerExchangeStartAllowed,
+} from './utils/partner-production-exchange-gate.util';
 
 /** Intent 유효 시간 — merchant.md §7.4 예시(10분) */
 const INTENT_TTL_MS = 10 * 60 * 1000;
@@ -76,9 +79,7 @@ export class PartnerPaymentIntentsService {
         ? PartnerClientScopeCode.EXCHANGE_REDEEM
         : PartnerClientScopeCode.EXCHANGE_CHARGE;
     await this.requireClientScope(partnerClientId, requiredScope);
-    if (exchangeType === PartnerExchangeType.REDEEM) {
-      await this.assertRedeemStartEnabled(partnerClientId);
-    }
+    await this.assertExchangeStartEnabled(partnerClientId, exchangeType);
 
     const returnOrigin = normalizeOrigin(dto.returnOrigin);
     if (!returnOrigin) {
@@ -294,6 +295,8 @@ export class PartnerPaymentIntentsService {
   ): Promise<EmbedPaymentIntentDto> {
     const intent = await this.requireIntent(intentId);
     await this.expireIfNeeded(intent);
+    // B4: ACTIVE 링크 소유자만 조회 (파트너명·금액·returnOrigin 유출 방지)
+    await this.requireEmbedCallerOwnsActiveLink(intent, userId);
 
     const partner = await this.partnerRepository.findOne({
       where: { id: intent.partnerId },
@@ -301,14 +304,6 @@ export class PartnerPaymentIntentsService {
     if (!partner) {
       throw PartnerDomainException.notFound();
     }
-
-    const link = await this.linkRepository.findOne({
-      where: {
-        partnerId: intent.partnerId,
-        partnerUserKey: intent.partnerUserKey,
-        status: UserPartnerLinkStatus.ACTIVE,
-      },
-    });
 
     const isRedeem =
       (intent.exchangeType ?? PartnerExchangeType.CHARGE) ===
@@ -337,23 +332,25 @@ export class PartnerPaymentIntentsService {
       blockReason = `${verb} 요청 시간이 지났어요.`;
     } else if (intent.status === PartnerPaymentIntentStatus.FAILED) {
       blockReason = intent.failureMessage ?? `${verb}에 실패했어요.`;
-    } else if (!link) {
-      blockReason = '먼저 업체와 BRIT 계정을 연결해 주세요.';
-    } else if (link.userId !== userId) {
-      blockReason =
-        '이 BRIT 계정은 해당 업체 회원과 연결되어 있지 않아요. 연결한 계정으로 로그인해 주세요.';
     } else {
       const user = await this.userService.findById(userId);
       if (!user || user.status !== UserStatus.ACTIVE) {
         blockReason = `ACTIVE 사용자만 ${verb}할 수 있어요.`;
-      } else if (
-        isRedeem &&
-        !(await this.isSandboxClient(intent.partnerClientId))
-      ) {
-        // 신규 REDEEM만 차단. PAYMENT_PROCESSING은 위 분기에서 복구 UX 유지.
+      } else if (isOutboundMutationPaused(this.configService)) {
+        // 신규 시작만 차단. PAYMENT_PROCESSING은 위 분기에서 복구 UX 유지.
         canAuthorize = false;
         blockReason =
-          '이 연동 환경에서는 환전을 아직 사용할 수 없어요. Sandbox에서 검증해 주세요.';
+          '지금은 충전·환전 처리를 잠시 멈춘 상태예요. 잠시 후 다시 시도해 주세요.';
+      } else if (
+        !(await this.isExchangeStartAllowed(
+          intent.partnerClientId,
+          isRedeem ? PartnerExchangeType.REDEEM : PartnerExchangeType.CHARGE,
+        ))
+      ) {
+        canAuthorize = false;
+        blockReason = isRedeem
+          ? '이 연동 환경에서는 환전을 아직 사용할 수 없어요. Sandbox에서 검증해 주세요.'
+          : '이 연동 환경에서는 충전을 아직 사용할 수 없어요. Sandbox에서 검증해 주세요.';
       } else {
         try {
           const wallet = await this.coinService.getWallet(userId);
@@ -373,7 +370,11 @@ export class PartnerPaymentIntentsService {
             // Embed 금액 선택 UI로 안내 — block 화면이 아님
             blockReason = null;
           }
-        } else if (intent.status === PartnerPaymentIntentStatus.CREATED) {
+        } else if (
+          intent.status === PartnerPaymentIntentStatus.CREATED ||
+          intent.status === PartnerPaymentIntentStatus.USER_AUTHORIZED
+        ) {
+          // USER_AUTHORIZED: B3 hold 재시도 허용
           canAuthorize = true;
           // REDEEM은 사용자 MS 차감 없음 — nonSellable로 막지 않음
           if (
@@ -433,17 +434,136 @@ export class PartnerPaymentIntentsService {
       }
       throw PartnerDomainException.paymentIntentNotAuthorizable();
     }
+
+    // B3: hold 직전 크래시로 USER_AUTHORIZED에 고착된 경우 — 동일 사용자만 hold 재시도
+    if (intent.status === PartnerPaymentIntentStatus.USER_AUTHORIZED) {
+      if (intent.authorizedUserId !== userId) {
+        throw PartnerDomainException.paymentIntentNotAuthorizable();
+      }
+      await this.assertAuthorizeCaller(intent, userId, dto.pin);
+      return this.completeAuthorizeHold(intent);
+    }
+
     this.assertIntentCreatedForMutation(intent);
     if (intent.amount == null || intent.amountLockedAt == null) {
       throw PartnerDomainException.paymentIntentAmountRequired();
     }
-    if (
-      (intent.exchangeType ?? PartnerExchangeType.CHARGE) ===
-      PartnerExchangeType.REDEEM
-    ) {
-      await this.assertRedeemStartEnabled(intent.partnerClientId);
+    await this.assertExchangeStartEnabled(
+      intent.partnerClientId,
+      intent.exchangeType ?? PartnerExchangeType.CHARGE,
+    );
+    await this.assertAuthorizeCaller(intent, userId, dto.pin);
+
+    const authorizedAt = new Date();
+    const claimed = await this.intentRepository
+      .createQueryBuilder()
+      .update(PartnerPaymentIntentEntity)
+      .set({
+        status: PartnerPaymentIntentStatus.USER_AUTHORIZED,
+        authorizedUserId: userId,
+        authorizedAt,
+      })
+      .where('id = :id', { id: intentId })
+      .andWhere('status = :status', {
+        status: PartnerPaymentIntentStatus.CREATED,
+      })
+      .execute();
+
+    if (!claimed.affected) {
+      const fresh = await this.requireIntent(intentId);
+      await this.expireIfNeeded(fresh);
+      if (
+        (fresh.status === PartnerPaymentIntentStatus.PAYMENT_PROCESSING ||
+          fresh.status === PartnerPaymentIntentStatus.COMPLETED) &&
+        fresh.authorizedUserId === userId
+      ) {
+        return this.toEmbedStatus(fresh);
+      }
+      if (
+        fresh.status === PartnerPaymentIntentStatus.USER_AUTHORIZED &&
+        fresh.authorizedUserId === userId
+      ) {
+        return this.completeAuthorizeHold(fresh);
+      }
+      throw PartnerDomainException.paymentIntentNotAuthorizable();
     }
 
+    const authorized = await this.requireIntent(intentId);
+    return this.completeAuthorizeHold(authorized);
+  }
+
+  async cancel(
+    intentId: string,
+    userId: string,
+  ): Promise<EmbedPaymentIntentStatusDto> {
+    const intent = await this.requireIntent(intentId);
+    await this.expireIfNeeded(intent);
+
+    if (intent.status === PartnerPaymentIntentStatus.CANCELLED) {
+      return this.toEmbedStatus(intent);
+    }
+    this.assertIntentCreatedForMutation(intent);
+    // B4: ACTIVE 링크 소유자만 취소 (미연결·타인 로그인 취소 DoS 방지)
+    await this.requireEmbedCallerOwnsActiveLink(intent, userId);
+
+    intent.status = PartnerPaymentIntentStatus.CANCELLED;
+    intent.cancelledAt = new Date();
+    await this.intentRepository.save(intent);
+    return this.toEmbedStatus(intent);
+  }
+
+  async statusForEmbed(
+    intentId: string,
+    userId: string,
+  ): Promise<EmbedPaymentIntentStatusDto> {
+    const intent = await this.requireIntent(intentId);
+    await this.expireIfNeeded(intent);
+    // B4: 링크 소유자만 상태 조회 (UUID 유출 시 타인 폴링 방지)
+    await this.requireEmbedCallerOwnsActiveLink(intent, userId);
+    return this.toEmbedStatus(intent);
+  }
+
+  private async requireIntent(
+    intentId: string,
+  ): Promise<PartnerPaymentIntentEntity> {
+    const intent = await this.intentRepository.findOne({
+      where: { id: intentId },
+    });
+    if (!intent) {
+      throw PartnerDomainException.paymentIntentNotFound();
+    }
+    return intent;
+  }
+
+  /**
+   * Embed 조회·취소·상태: ACTIVE 링크의 userId === caller.
+   * 미연결·타인 → NOT_FOUND (존재 여부·메타 유출 최소화). 잘못된 계정은 USER_MISMATCH.
+   */
+  private async requireEmbedCallerOwnsActiveLink(
+    intent: PartnerPaymentIntentEntity,
+    userId: string,
+  ): Promise<UserPartnerLinkEntity> {
+    const link = await this.linkRepository.findOne({
+      where: {
+        partnerId: intent.partnerId,
+        partnerUserKey: intent.partnerUserKey,
+        status: UserPartnerLinkStatus.ACTIVE,
+      },
+    });
+    if (!link) {
+      throw PartnerDomainException.paymentIntentNotFound();
+    }
+    if (link.userId !== userId) {
+      throw PartnerDomainException.paymentIntentUserMismatch();
+    }
+    return link;
+  }
+
+  private async assertAuthorizeCaller(
+    intent: PartnerPaymentIntentEntity,
+    userId: string,
+    pin: string,
+  ): Promise<void> {
     const link = await this.linkRepository.findOne({
       where: {
         partnerId: intent.partnerId,
@@ -463,12 +583,19 @@ export class PartnerPaymentIntentsService {
       throw PartnerDomainException.userNotActiveForExchange();
     }
 
-    await this.userService.verifyTransactionPin(userId, dto.pin);
+    await this.userService.verifyTransactionPin(userId, pin);
+  }
 
-    intent.status = PartnerPaymentIntentStatus.USER_AUTHORIZED;
-    intent.authorizedUserId = userId;
-    intent.authorizedAt = new Date();
-    await this.intentRepository.save(intent);
+  /**
+   * B3: USER_AUTHORIZED → hold → PAYMENT_PROCESSING (조건부).
+   * begin*Hold는 intent:{id} 멱등. 실패 시 USER_AUTHORIZED → FAILED.
+   */
+  private async completeAuthorizeHold(
+    intent: PartnerPaymentIntentEntity,
+  ): Promise<EmbedPaymentIntentStatusDto> {
+    if (intent.amount == null) {
+      throw PartnerDomainException.paymentIntentAmountRequired();
+    }
 
     try {
       const holdDto = {
@@ -491,99 +618,77 @@ export class PartnerPaymentIntentsService {
               holdDto,
             );
 
-      intent.status = PartnerPaymentIntentStatus.PAYMENT_PROCESSING;
-      intent.partnerExchangeId = exchange.id;
-      intent.failureCode = null;
-      intent.failureMessage = null;
-      await this.intentRepository.save(intent);
+      const moved = await this.intentRepository
+        .createQueryBuilder()
+        .update(PartnerPaymentIntentEntity)
+        .set({
+          status: PartnerPaymentIntentStatus.PAYMENT_PROCESSING,
+          partnerExchangeId: exchange.id,
+          failureCode: null,
+          failureMessage: null,
+        })
+        .where('id = :id', { id: intent.id })
+        .andWhere('status = :status', {
+          status: PartnerPaymentIntentStatus.USER_AUTHORIZED,
+        })
+        .execute();
 
-      return this.toEmbedStatus(intent);
+      if (!moved.affected) {
+        const fresh = await this.requireIntent(intent.id);
+        if (
+          fresh.status === PartnerPaymentIntentStatus.PAYMENT_PROCESSING ||
+          fresh.status === PartnerPaymentIntentStatus.COMPLETED
+        ) {
+          return this.toEmbedStatus(fresh);
+        }
+        throw PartnerDomainException.paymentIntentNotAuthorizable();
+      }
+
+      const processing = await this.requireIntent(intent.id);
+      return this.toEmbedStatus(processing);
     } catch (error) {
+      // hold 성공 후 상태 경합(NOT_AUTHORIZABLE)은 FAILED로 덮지 않음
+      if (
+        error instanceof HttpException &&
+        extractFailure(error).code === 'PARTNER_PAYMENT_INTENT_NOT_AUTHORIZABLE'
+      ) {
+        throw error;
+      }
       const { code, message } = extractFailure(error);
-      intent.status = PartnerPaymentIntentStatus.FAILED;
-      intent.failedAt = new Date();
-      intent.failureCode = code;
-      intent.failureMessage = message;
-      await this.intentRepository.save(intent);
+      await this.intentRepository
+        .createQueryBuilder()
+        .update(PartnerPaymentIntentEntity)
+        .set({
+          status: PartnerPaymentIntentStatus.FAILED,
+          failedAt: new Date(),
+          failureCode: code,
+          failureMessage: message,
+        })
+        .where('id = :id', { id: intent.id })
+        .andWhere('status = :status', {
+          status: PartnerPaymentIntentStatus.USER_AUTHORIZED,
+        })
+        .execute();
       throw error;
     }
-  }
-
-  async cancel(
-    intentId: string,
-    userId: string,
-  ): Promise<EmbedPaymentIntentStatusDto> {
-    const intent = await this.requireIntent(intentId);
-    await this.expireIfNeeded(intent);
-
-    if (intent.status === PartnerPaymentIntentStatus.CANCELLED) {
-      return this.toEmbedStatus(intent);
-    }
-    this.assertIntentCreatedForMutation(intent);
-
-    const link = await this.linkRepository.findOne({
-      where: {
-        partnerId: intent.partnerId,
-        partnerUserKey: intent.partnerUserKey,
-        status: UserPartnerLinkStatus.ACTIVE,
-      },
-    });
-    // 연결이 없어도 본인 팝업에서 취소를 허용하려면 returnOrigin만으로 부족.
-    // 로그인 사용자 + CREATED면 취소 가능. 링크 소유자면 더 확실.
-    if (link && link.userId !== userId) {
-      throw PartnerDomainException.paymentIntentUserMismatch();
-    }
-
-    intent.status = PartnerPaymentIntentStatus.CANCELLED;
-    intent.cancelledAt = new Date();
-    await this.intentRepository.save(intent);
-    return this.toEmbedStatus(intent);
-  }
-
-  async statusForEmbed(
-    intentId: string,
-    userId: string,
-  ): Promise<EmbedPaymentIntentStatusDto> {
-    const intent = await this.requireIntent(intentId);
-    await this.expireIfNeeded(intent);
-    // 상태 조회는 링크 소유 또는 승인 사용자만
-    if (intent.authorizedUserId && intent.authorizedUserId !== userId) {
-      const link = await this.linkRepository.findOne({
-        where: {
-          partnerId: intent.partnerId,
-          partnerUserKey: intent.partnerUserKey,
-          status: UserPartnerLinkStatus.ACTIVE,
-        },
-      });
-      if (!link || link.userId !== userId) {
-        throw PartnerDomainException.paymentIntentNotFound();
-      }
-    }
-    return this.toEmbedStatus(intent);
-  }
-
-  private async requireIntent(
-    intentId: string,
-  ): Promise<PartnerPaymentIntentEntity> {
-    const intent = await this.intentRepository.findOne({
-      where: { id: intentId },
-    });
-    if (!intent) {
-      throw PartnerDomainException.paymentIntentNotFound();
-    }
-    return intent;
   }
 
   private async expireIfNeeded(
     intent: PartnerPaymentIntentEntity,
   ): Promise<void> {
-    if (
-      intent.status === PartnerPaymentIntentStatus.CREATED &&
-      intent.expiresAt.getTime() <= Date.now()
-    ) {
-      intent.status = PartnerPaymentIntentStatus.EXPIRED;
-      await this.intentRepository.save(intent);
+    if (intent.expiresAt.getTime() > Date.now()) {
+      return;
     }
+    // CREATED, 또는 hold 전 USER_AUTHORIZED 고착분도 만료 (B3)
+    const canExpire =
+      intent.status === PartnerPaymentIntentStatus.CREATED ||
+      (intent.status === PartnerPaymentIntentStatus.USER_AUTHORIZED &&
+        intent.partnerExchangeId == null);
+    if (!canExpire) {
+      return;
+    }
+    intent.status = PartnerPaymentIntentStatus.EXPIRED;
+    await this.intentRepository.save(intent);
   }
 
   /** authorize/cancel: 만료는 EXPIRED, 그 외 비가역 상태는 NOT_AUTHORIZABLE */
@@ -648,20 +753,40 @@ export class PartnerPaymentIntentsService {
     }
   }
 
-  /** 신규 REDEEM 시작(create/authorize) — Sandbox만. 진행 중 복구는 Worker 경로. */
-  private async assertRedeemStartEnabled(
+  /**
+   * 신규 CHARGE/REDEEM 시작(create/authorize) 게이트.
+   * Sandbox 또는 Production+플래그 · 긴급중단이면 차단. 진행 중 복구는 Worker 경로.
+   */
+  private async assertExchangeStartEnabled(
     partnerClientId: string,
+    exchangeType: PartnerExchangeType,
   ): Promise<void> {
-    if (!(await this.isSandboxClient(partnerClientId))) {
-      throw PartnerDomainException.redeemNotEnabled();
+    if (isOutboundMutationPaused(this.configService)) {
+      throw PartnerDomainException.outboundMutationPaused();
     }
+    if (await this.isExchangeStartAllowed(partnerClientId, exchangeType)) {
+      return;
+    }
+    throw exchangeType === PartnerExchangeType.REDEEM
+      ? PartnerDomainException.redeemNotEnabled()
+      : PartnerDomainException.chargeNotEnabled();
   }
 
-  private async isSandboxClient(partnerClientId: string): Promise<boolean> {
+  private async isExchangeStartAllowed(
+    partnerClientId: string,
+    exchangeType: PartnerExchangeType,
+  ): Promise<boolean> {
+    if (isOutboundMutationPaused(this.configService)) {
+      return false;
+    }
     const client = await this.clientRepository.findOne({
       where: { id: partnerClientId },
     });
-    return client?.environment === PartnerClientEnvironment.SANDBOX;
+    return isPartnerExchangeStartAllowed(
+      client?.environment,
+      exchangeType,
+      this.configService,
+    );
   }
 
   private toCreatedDto(

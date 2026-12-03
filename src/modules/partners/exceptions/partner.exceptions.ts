@@ -477,12 +477,30 @@ export class PartnerDomainException {
     });
   }
 
-  /** Production 등 Sandbox 외 Client의 신규 REDEEM 시작 차단 (B5-4) */
+  /** Production Client 신규 CHARGE 시작 차단 (게이트 플래그 전) */
+  static chargeNotEnabled(): ForbiddenException {
+    return new ForbiddenException({
+      code: 'PARTNER_CHARGE_NOT_ENABLED',
+      message:
+        '이 연동 환경에서는 충전(CHARGE)을 아직 사용할 수 없어요. Sandbox에서 검증해 주세요.',
+    });
+  }
+
+  /** Production Client 신규 REDEEM 시작 차단 (게이트 플래그 전) */
   static redeemNotEnabled(): ForbiddenException {
     return new ForbiddenException({
       code: 'PARTNER_REDEEM_NOT_ENABLED',
       message:
         '이 연동 환경에서는 환전(REDEEM)을 아직 사용할 수 없어요. Sandbox에서 검증해 주세요.',
+    });
+  }
+
+  /** 외부 자산 변경 긴급 중단 — 신규 Intent/PIN 차단 */
+  static outboundMutationPaused(): ForbiddenException {
+    return new ForbiddenException({
+      code: 'PARTNER_OUTBOUND_MUTATION_PAUSED',
+      message:
+        '지금은 충전·환전 처리를 잠시 멈춘 상태예요. 잠시 후 다시 시도해 주세요.',
     });
   }
 
