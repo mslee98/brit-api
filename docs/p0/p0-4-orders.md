@@ -9,7 +9,8 @@ ACTIVE + ACTIVE 계좌
   → POST /sell-orders  (sellable 전액 lock, OPEN)
   → POST /buy-orders   (MATCHING만 — 자동 Trade 없음)
   → GET  /buy-orders/:id/candidates
-  → POST /buy-orders/:id/match
+  → POST /buy-orders/:id/apply → 판매자 Accept (P0-5b)
+  (레거시 POST …/match 는 B1부터 410)
 ```
 
 ## 핵심 파일
@@ -49,7 +50,7 @@ Buy 생성은 `MATCHING` 주문만 반환한다. 즉시 매칭하지 않는다.
 | GET | `/buy-orders/:id` | 상세 |
 | GET | `/buy-orders/:id/matching-status` | 복구/재진입 |
 | GET | `/buy-orders/:id/candidates` | Exact/Near 후보 |
-| POST | `/buy-orders/:id/match` | 판매자 선택 → Trade |
+| POST | `/buy-orders/:id/match` | **폐기(B1)** — Apply→Accept 사용 |
 | POST | `/buy-orders/:id/cancel` | **MATCHING만** |
 | POST | `/sell-orders` | 전액 lock |
 | GET | `/sell-orders` | 내 판매 목록 |

@@ -249,7 +249,24 @@ POST   /v1/admin/partners/:partnerId/clients/:partnerClientId/revoke
 
 ---
 
-## 6. 구현 체크
+## 6. Production CHARGE/REDEEM 게이트 (TQ-0 · Gate3 정책)
+
+제품 SoT: [merchant.md §8.9](../../../brit-front/docs/domains/merchant.md).  
+코드: `utils/partner-production-exchange-gate.util.ts` · Intent Gate1/2 · Ops Gate3 · Worker `PAUSED`.
+
+| env | 의미 | truthy |
+|-----|------|--------|
+| `PARTNER_PRODUCTION_CHARGE_ENABLED` | Production **신규** CHARGE Intent/PIN | `1` · `true` · `yes` |
+| `PARTNER_PRODUCTION_REDEEM_ENABLED` | Production **신규** REDEEM Intent/PIN | 동일 |
+| `PARTNER_OUTBOUND_MUTATION_PAUSED` | 외부 CREDIT/DEBIT **긴급 중단** | 동일 |
+
+Sandbox는 출시 플래그만 우회. Hold 완료 건은 출시 OFF여도 Gate3가 CREDIT/DEBIT 실행.  
+긴급중단 시 Job `PAUSED`(STATUS 루프 없음) · 해제 시 PENDING 복귀.  
+개방 전 품질: merchant.md §18.2 TQ-1…3.
+
+---
+
+## 7. 구현 체크
 
 - [x] 정책·API 문서
 - [x] Migration + Entity (`1753380000000-AddPartnerAdminOnboarding`)
@@ -259,3 +276,4 @@ POST   /v1/admin/partners/:partnerId/clients/:partnerClientId/revoke
 - [x] Client 발급 API·Admin UI
 - [x] 업체 포털 (`brit-partner`) 조회·Sandbox CHARGE/REDEEM
 - [x] idempotency partner-scope + Partners/Members 단위 테스트
+- [x] Production 게이트 util (§8.9 · TQ-0 · Gate3 출시/긴급중단 분리)

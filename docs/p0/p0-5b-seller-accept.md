@@ -1,7 +1,7 @@
 # P0-5b 판매자 수락 매칭 (M1~M4 백엔드 코어 구현)
 
 > **상태:** M0 정책 + **M1~M4 코드 구현** (Apply→Accept/Reject/Cancel/Expire).  
-> **병행:** [p0-5-matching.md](./p0-5-matching.md)의 `POST /match`는 아직 유지. 전면 개편은 M10.  
+> **레거시 `/match`:** B1부터 공개 진입 차단 (`MATCH_ENDPOINT_RETIRED`). 본문 삭제는 [security-money-flow-hardening.md](./security-money-flow-hardening.md) B12.  
 > **전문(UX·TX·테스트):** [trade-seller-accept-flow.md](../../../brit-front/docs/process/trade-seller-accept-flow.md) **v0.4**  
 > **작업 지시서:** [p0-5b-m1-m4-plan.md](./p0-5b-m1-m4-plan.md)
 
@@ -12,6 +12,8 @@ Apply → remaining↓ reserved↑ → TradeRequest PENDING_SELLER → Buy REQUE
 Accept → (재차감 없음) Trade Binding → Buy MATCHED → 입금 TTL 시작
 Reject|Expire|Cancel → release() → reserved↓ remaining↑ → Buy MATCHING
                                                         (origin=MARKET이면 Buy CANCELLED)
+  ※ Sell이 이미 CANCELLED면 remaining/OPEN 부활 금지 (B6: reserved→cancelled + 지갑 unlock).
+    Accept도 CANCELLED Sell 거부.
 ```
 
 `trade_requests.origin` (pg enum `trade_request_origin`, 기본 `MATCHING`). 거래소 요청은 `POST /v1/buy-orders/market-request` (body `sellOrderId`, `expectedCoinAmount`, `Idempotency-Key` 필수)로 BuyOrder 생성과 Apply(`MARKET`, 정확 매칭)를 한 트랜잭션에서 처리한다. Apply가 실패하면 BuyOrder도 롤백된다. `MARKET` 요청은 종료 시 MATCHING 탐색으로 돌아가지 않고 구매 주문을 닫으며, 거절 푸시 deepLink는 `/market`. apply body의 `origin`은 하위 호환용으로만 남아 있다.

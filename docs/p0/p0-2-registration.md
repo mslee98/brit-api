@@ -34,6 +34,10 @@ register (PENDING, 토큰 없음)
 | Method | Path | 설명 |
 |---|---|---|
 | GET | `/banks` · `/banks/:bankId` | 활성 은행만 (아이콘 URL 포함). Bearer 불필요 |
+| POST | `/auth/login-id/check` · `/auth/nickname/check` | `{ available }` — Credentials 사전 체크 |
+| POST | `/auth/phone/check` | `{ available }` — Identity 전화 step |
+| POST | `/auth/resident-number/check` | `{ available }` — Identity 주민번호 step |
+| POST | `/auth/account-number/check` | `{ available }` — Account → Pin 직전 |
 | POST | `/auth/register` | 201, `{ userId, status, nextAction: WAIT_FOR_APPROVAL }` |
 | GET | `/auth/registration-status` | UNDER_REVIEW / ACTION_REQUIRED / COMPLETED |
 | PATCH | `/auth/registration` | REJECTED 재제출 → 다시 PENDING |

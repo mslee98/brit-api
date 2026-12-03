@@ -11,7 +11,8 @@ WAITING_BUYER_PAYMENT
   └ 입금 전 cancel → CANCELLED
 WAITING_SELLER_CONFIRMATION
   ├ 판매자 timeout → DISPUTED (+ trade_disputes)
-  └ 쌍방취소 4단계 → CANCELLED
+  ├ 쌍방취소 4단계 → CANCELLED
+  └ **B2:** `CANCELLATION_REQUESTED` 이후 `confirm-payment` 거부 (`TRADE_CANNOT_CONFIRM_DURING_CANCELLATION`), `canConfirmPayment=false`
 ```
 
 판매자 확인 ≠ 거래 완료. Coin이 구매자 Lot으로 옮겨야 `COMPLETED`.
@@ -152,3 +153,4 @@ Trades는 주문 이벤트를 직접 보내지 않는다. 거래 완료로 주�
 8. 거래 화면 데이터는 `GET /trades/:id` + `actions`다. 소켓은 그 GET을 언제 다시 칠지의 신호다. 거래 알림(입금 신고·철회·완료·취소·만료·분쟁)은 인앱 알림함 + outbox Web Push로 간다. 양쪽 당사자 알림은 사건 1건에 수신자 2건이다 ([p0-notifications.md](./p0-notifications.md)).
 9. 분쟁 진입·판결은 **P0-7** ([p0-7-disputes.md](./p0-7-disputes.md)). Workbench(M2)·채팅 REST(M3) 완료. 증빙·매크로는 M4.
 10. P2P로 받은 Coin은 다시 팔 수 있다 (`is_sellable=true`). 정책이 바뀌면 credit 호출부만 보면 된다.
+11. **입금 신고·확인은 명예 시스템**이다. 은행 실입금 검증 없음. 정책·카피·운영: [trade-payment-honor-system.md](../../../brit-front/docs/process/trade-payment-honor-system.md) (B14).
