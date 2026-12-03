@@ -33,6 +33,7 @@ describe('UserService bank account change', () => {
     createQueryBuilder: jest.Mock;
   };
   let banksService: { findActiveByCode: jest.Mock };
+  let roleRepository: { count: jest.Mock };
   let service: UserService;
 
   beforeEach(async () => {
@@ -55,6 +56,7 @@ describe('UserService bank account change', () => {
       })),
       createQueryBuilder: jest.fn(),
     };
+    roleRepository = { count: jest.fn().mockResolvedValue(0) };
     banksService = {
       findActiveByCode: jest.fn().mockResolvedValue({ code: '090' }),
     };
@@ -86,7 +88,10 @@ describe('UserService bank account change', () => {
           provide: getRepositoryToken(UserProfileEntity),
           useValue: profileRepository,
         },
-        { provide: getRepositoryToken(UserRoleEntity), useValue: {} },
+        {
+          provide: getRepositoryToken(UserRoleEntity),
+          useValue: roleRepository,
+        },
         {
           provide: getRepositoryToken(UserBankAccountEntity),
           useValue: bankAccountRepository,
@@ -281,7 +286,9 @@ describe('UserService bank account change', () => {
         service.rejectBankAccountChange('admin-1', userId, pendingId, {
           reason: '   ',
         }),
-      ).rejects.toEqual(UserBankAccountDomainException.rejectionReasonRequired());
+      ).rejects.toEqual(
+        UserBankAccountDomainException.rejectionReasonRequired(),
+      );
     });
   });
 
@@ -346,6 +353,99 @@ describe('UserService bank account change', () => {
           bankName: '국민',
         }),
       });
+    });
+  });
+
+  describe('getMe 권한', () => {
+    beforeEach(() => {
+      userRepository.findOne.mockResolvedValue({
+        id: userId,
+        loginId: 'brit01',
+        status: UserStatus.ACTIVE,
+        profile: { name: '김브릿', nickname: null },
+      });
+    });
+
+    it('계좌 변경 심사 중에도 기존 ACTIVE 계좌로 거래할 수 있다', async () => {
+      bankAccountRepository.findOne
+        .mockResolvedValueOnce({
+          id: pendingId,
+          status: UserBankAccountStatus.PENDING_APPROVAL,
+        })
+        .mockResolvedValueOnce({
+          id: activeId,
+          status: UserBankAccountStatus.ACTIVE,
+        });
+
+      const me = await service.getMe(userId);
+
+      expect(me.permissions).toEqual({
+        canTrade: true,
+        canUsePartnerExchange: true,
+      });
+      expect(me.bankAccount.status).toBe(UserBankAccountStatus.ACTIVE);
+      expect(me.nextAction).toBe('NONE');
+    });
+
+    it('계좌 변경이 거절돼도 기존 ACTIVE 계좌가 있으면 NONE', async () => {
+      bankAccountRepository.findOne
+        .mockResolvedValueOnce({
+          id: pendingId,
+          status: UserBankAccountStatus.REJECTED,
+        })
+        .mockResolvedValueOnce({
+          id: activeId,
+          status: UserBankAccountStatus.ACTIVE,
+        });
+
+      const me = await service.getMe(userId);
+
+      expect(me.permissions.canTrade).toBe(true);
+      expect(me.nextAction).toBe('NONE');
+    });
+
+    it('ACTIVE 계좌가 없으면 거래할 수 없다', async () => {
+      bankAccountRepository.findOne
+        .mockResolvedValueOnce({
+          id: pendingId,
+          status: UserBankAccountStatus.PENDING_APPROVAL,
+        })
+        .mockResolvedValueOnce(null);
+
+      const me = await service.getMe(userId);
+
+      expect(me.permissions.canTrade).toBe(false);
+      expect(me.nextAction).toBe('WAIT_FOR_APPROVAL');
+    });
+
+    it('관리자 역할이 있으면 거래할 수 없다 (ADMIN_P2P_NOT_ALLOWED와 같은 기준)', async () => {
+      bankAccountRepository.findOne.mockResolvedValueOnce({
+        id: activeId,
+        status: UserBankAccountStatus.ACTIVE,
+      });
+      roleRepository.count.mockResolvedValueOnce(1);
+
+      const me = await service.getMe(userId);
+
+      expect(me.permissions.canTrade).toBe(false);
+      expect(me.nextAction).toBe('NONE');
+    });
+
+    it('정지된 사용자는 ACTIVE 계좌가 있어도 거래할 수 없다', async () => {
+      userRepository.findOne.mockResolvedValue({
+        id: userId,
+        loginId: 'brit01',
+        status: UserStatus.SUSPENDED,
+        profile: { name: '김브릿', nickname: null },
+      });
+      bankAccountRepository.findOne.mockResolvedValueOnce({
+        id: activeId,
+        status: UserBankAccountStatus.ACTIVE,
+      });
+
+      const me = await service.getMe(userId);
+
+      expect(me.permissions.canTrade).toBe(false);
     });
   });
 });

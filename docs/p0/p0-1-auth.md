@@ -86,7 +86,8 @@ PIN 분실 재설정은 결과 userId가 **로그인 세션 userId와 같아야*
 ## 주의
 
 1. **로그인 허용 상태**는 `ACTIVE | PENDING | REJECTED`다. `user-status.enum.ts` 주석의 “PENDING 로그인 불가”와 **코드가 다르다**. 구현(`assertLoginAllowed`)을 따른다.
-2. PENDING/REJECTED는 로그인되지만 `permissions.canTrade === false`. 주문 API는 별도로 `assertP2pEligible` (ACTIVE + ACTIVE 계좌).
+2. PENDING/REJECTED는 로그인되지만 `permissions.canTrade === false`. 주문 API는 별도로 `assertP2pEligibleInTransaction` (ACTIVE + 관리자 역할 없음 + ACTIVE 계좌 1개 이상).
+   `/auth/me`의 `canTrade`도 같은 기준이다. 계좌 변경 심사·거절 중에는 기존 ACTIVE 계좌가 남아 있으므로 `canTrade === true`, `bankAccount.status === ACTIVE`, `nextAction === NONE`이다.
 3. 정지/탈퇴 시 `UserService`가 ACTIVE 세션을 일괄 revoke한다. 이미 발급된 JWT는 Guard의 세션 재검증에서 막힌다.
 4. 프론트 localStorage에 `status: authenticated`만 있고 토큰이 없으면 UI는 로그인으로 보여도 API는 401이다.
 5. `pendingApproval()` (`PENDING_APPROVAL`)·`accountRejected()` (`ACCOUNT_REJECTED`)는 예외 팩토리에 남아 있지만, 로그인은 PENDING/REJECTED를 막지 않는다. 거래 차단은 `canTrade`/주문 가드로 한다.

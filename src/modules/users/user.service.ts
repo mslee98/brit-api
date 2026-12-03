@@ -840,21 +840,40 @@ export class UserService {
       where: { userId },
       order: { requestedAt: 'DESC' },
     });
+    // assertP2pEligibleInTransaction과 같은 기준. 계좌 변경 심사·거절 중에도 기존 ACTIVE 계좌로 거래한다
+    const activeBank =
+      latestBank?.status === UserBankAccountStatus.ACTIVE
+        ? latestBank
+        : await this.bankAccountRepository.findOne({
+            where: { userId, status: UserBankAccountStatus.ACTIVE },
+          });
+    const bankStatus = activeBank?.status ?? latestBank?.status ?? null;
+    const adminRoleCount =
+      user.status === UserStatus.ACTIVE && activeBank
+        ? await this.roleRepository.count({
+            where: {
+              userId,
+              status: RoleGrantStatus.ACTIVE,
+              role: In([UserRole.ADMIN, UserRole.SYS_ADMIN]),
+            },
+          })
+        : 0;
     const canTrade =
       user.status === UserStatus.ACTIVE &&
-      latestBank?.status === UserBankAccountStatus.ACTIVE;
+      Boolean(activeBank) &&
+      adminRoleCount === 0;
     return {
       id: user.id,
       loginId: user.loginId,
       name: user.profile.name,
       nickname: user.profile.nickname,
       status: user.status,
-      bankAccount: { status: latestBank?.status ?? null },
+      bankAccount: { status: bankStatus },
       permissions: {
-        canTrade: Boolean(canTrade),
-        canUsePartnerExchange: Boolean(canTrade),
+        canTrade,
+        canUsePartnerExchange: canTrade,
       },
-      nextAction: this.getNextAction(user.status, latestBank?.status ?? null),
+      nextAction: this.getNextAction(user.status, bankStatus),
     };
   }
 
