@@ -193,6 +193,26 @@ export const NOTIFICATION_POLICY: Record<
     title: '업체 연결 승인이 필요해요',
     body: 'BRIT 팝업에 표시된 연결을 승인해 주세요',
   },
+  [NotificationEventType.BANK_ACCOUNT_CHANGE_REQUESTED]: {
+    eventType: NotificationEventType.BANK_ACCOUNT_CHANGE_REQUESTED,
+    recipientRole: 'ADMINS',
+    inApp: true,
+    push: false,
+    priority: NotificationPriority.NORMAL,
+    ttlSeconds: 86_400,
+    title: '계좌 변경 승인 요청',
+    body: '사용자가 은행 계좌 변경을 신청했어요. 검토가 필요해요.',
+  },
+  [NotificationEventType.PARTNER_RECON_REQUIRED]: {
+    eventType: NotificationEventType.PARTNER_RECON_REQUIRED,
+    recipientRole: 'ADMINS',
+    inApp: true,
+    push: false,
+    priority: NotificationPriority.URGENT,
+    ttlSeconds: 86_400,
+    title: '업체 전환 대사 필요',
+    body: '외부 결과 확인이 필요한 전환이 있어요. 대사 화면에서 재조회하세요.',
+  },
 };
 
 export function getNotificationPolicy(

@@ -9,4 +9,6 @@ export enum NotificationReferenceType {
   TRADE = 'TRADE',
   SELL_ORDER = 'SELL_ORDER',
   PARTNER_LINK_SESSION = 'PARTNER_LINK_SESSION',
+  /** 업체 CHARGE/REDEEM exchange */
+  PARTNER_EXCHANGE = 'PARTNER_EXCHANGE',
 }

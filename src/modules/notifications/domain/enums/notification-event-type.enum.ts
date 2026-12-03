@@ -37,4 +37,8 @@ export enum NotificationEventType {
   DISPUTE_RESOLVED = 'DISPUTE_RESOLVED',
   /** 업체 연결 claim 후 → claim된 BRIT 사용자 (승인 요청) */
   PARTNER_LINK_APPROVAL_REQUESTED = 'PARTNER_LINK_APPROVAL_REQUESTED',
+  /** ACTIVE 사용자 계좌 변경 신청 → 관리자 */
+  BANK_ACCOUNT_CHANGE_REQUESTED = 'BANK_ACCOUNT_CHANGE_REQUESTED',
+  /** 업체 전환 대사 필요 → 관리자 */
+  PARTNER_RECON_REQUIRED = 'PARTNER_RECON_REQUIRED',
 }

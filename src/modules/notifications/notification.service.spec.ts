@@ -1,17 +1,21 @@
 import { EntityManager, QueryFailedError, Repository } from 'typeorm';
 
 import { NotificationEventType } from './domain/enums/notification-event-type.enum';
+import { NotificationOutboxStatus } from './domain/enums/notification-outbox-status.enum';
 import { NotificationReferenceType } from './domain/enums/notification-reference-type.enum';
 import { NotificationEventEntity } from './infrastructure/entities/notification-event.entity';
 import { NotificationOutboxEntity } from './infrastructure/entities/notification-outbox.entity';
 import { NotificationRecipientEntity } from './infrastructure/entities/notification-recipient.entity';
+import { UserNotificationPreferencesEntity } from './infrastructure/entities/user-notification-preferences.entity';
 import { NotificationStreamService } from './notification-stream.service';
 import { NotificationService } from './notification.service';
 
 type Row = Record<string, unknown>;
 
-/** event / recipient / outbox 저장소를 메모리 배열로 흉내 낸다 */
-function createInMemoryManager() {
+/** event / recipient / outbox / preferences 저장소를 메모리 배열로 흉내 낸다 */
+function createInMemoryManager(
+  preferenceRows: Row[] = [],
+) {
   const events: Row[] = [];
   const recipients: Row[] = [];
   const outbox: Row[] = [];
@@ -50,6 +54,7 @@ function createInMemoryManager() {
     [NotificationEventEntity, repoFor(events)],
     [NotificationRecipientEntity, repoFor(recipients)],
     [NotificationOutboxEntity, repoFor(outbox)],
+    [UserNotificationPreferencesEntity, repoFor(preferenceRows)],
   ]);
 
   const manager = {
@@ -63,17 +68,45 @@ function createInMemoryManager() {
     events,
     recipients,
     outbox,
+    preferences: preferenceRows,
   };
 }
 
-describe('NotificationService.enqueueTradePushInTransaction', () => {
+function createService(
+  preferencesRepo?: Repository<UserNotificationPreferencesEntity>,
+) {
   const publishToUser = jest.fn();
+  const prefsStore: Row[] = [];
+  const defaultPrefsRepo = {
+    findOne: ({ where }: { where: { userId: string } }) =>
+      Promise.resolve(
+        prefsStore.find((row) => row.userId === where.userId) ?? null,
+      ),
+    create: (data: Row) => ({ ...data }),
+    save: (data: Row) => {
+      const idx = prefsStore.findIndex((row) => row.userId === data.userId);
+      if (idx >= 0) {
+        prefsStore[idx] = { ...prefsStore[idx], ...data };
+        return Promise.resolve(prefsStore[idx]);
+      }
+      prefsStore.push(data);
+      return Promise.resolve(data);
+    },
+  } as unknown as Repository<UserNotificationPreferencesEntity>;
+
   const service = new NotificationService(
     {} as Repository<NotificationEventEntity>,
     {} as Repository<NotificationRecipientEntity>,
     {} as Repository<NotificationOutboxEntity>,
+    preferencesRepo ?? defaultPrefsRepo,
     { publishToUser } as unknown as NotificationStreamService,
   );
+
+  return { service, publishToUser, prefsStore };
+}
+
+describe('NotificationService.enqueueTradePushInTransaction', () => {
+  const { service, publishToUser } = createService();
 
   const base = {
     eventType: NotificationEventType.TRADE_COMPLETED,
@@ -138,5 +171,66 @@ describe('NotificationService.enqueueTradePushInTransaction', () => {
     expect(db.events).toHaveLength(1);
     expect(db.recipients).toHaveLength(1);
     expect(db.outbox).toHaveLength(1);
+  });
+
+  it('tradePush off이면 outbox는 SKIPPED + PREFERENCE_DISABLED, recipient는 유지', async () => {
+    const db = createInMemoryManager([
+      {
+        userId: 'buyer-1',
+        tradePush: false,
+        disputePush: true,
+        registrationPush: true,
+      },
+    ]);
+
+    await service.enqueueTradePushInTransaction(db.manager, {
+      ...base,
+      recipientUserId: 'buyer-1',
+      recipientRole: 'BUYER',
+    });
+
+    expect(db.recipients).toHaveLength(1);
+    expect(db.outbox).toHaveLength(1);
+    expect(db.outbox[0]).toMatchObject({
+      status: NotificationOutboxStatus.SKIPPED,
+      lastError: 'PREFERENCE_DISABLED',
+      recipientUserId: 'buyer-1',
+    });
+    expect(publishToUser).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('NotificationService preferences', () => {
+  it('GET은 행이 없으면 기본값 true를 반환한다', async () => {
+    const { service } = createService();
+    await expect(service.getPreferences('user-1')).resolves.toEqual({
+      tradePush: true,
+      disputePush: true,
+      registrationPush: true,
+    });
+  });
+
+  it('PATCH는 upsert 후 전체 preference를 반환한다', async () => {
+    const { service, prefsStore } = createService();
+
+    const first = await service.updatePreferences('user-1', {
+      tradePush: false,
+    });
+    expect(first).toEqual({
+      tradePush: false,
+      disputePush: true,
+      registrationPush: true,
+    });
+    expect(prefsStore).toHaveLength(1);
+
+    const second = await service.updatePreferences('user-1', {
+      disputePush: false,
+    });
+    expect(second).toEqual({
+      tradePush: false,
+      disputePush: false,
+      registrationPush: true,
+    });
+    expect(prefsStore).toHaveLength(1);
   });
 });

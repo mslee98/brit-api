@@ -24,10 +24,16 @@ import {
   actionRequiredSql,
   resolveActionState,
 } from './domain/notification-action-state';
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  isPushAllowedByPreferences,
+  type NotificationPreferences,
+} from './domain/notification-preference.util';
 import { NotificationDomainException } from './exceptions/notification.exceptions';
 import { NotificationEventEntity } from './infrastructure/entities/notification-event.entity';
 import { NotificationOutboxEntity } from './infrastructure/entities/notification-outbox.entity';
 import { NotificationRecipientEntity } from './infrastructure/entities/notification-recipient.entity';
+import { UserNotificationPreferencesEntity } from './infrastructure/entities/user-notification-preferences.entity';
 import { NotificationStreamService } from './notification-stream.service';
 
 export type EnqueueTradePushInput = {
@@ -135,8 +141,52 @@ export class NotificationService {
     private readonly recipientRepository: Repository<NotificationRecipientEntity>,
     @InjectRepository(NotificationOutboxEntity)
     private readonly outboxRepository: Repository<NotificationOutboxEntity>,
+    @InjectRepository(UserNotificationPreferencesEntity)
+    private readonly preferencesRepository: Repository<UserNotificationPreferencesEntity>,
     private readonly notificationStreamService: NotificationStreamService,
   ) {}
+
+  async getPreferences(userId: string): Promise<NotificationPreferences> {
+    const row = await this.preferencesRepository.findOne({
+      where: { userId },
+    });
+    if (!row) {
+      return { ...DEFAULT_NOTIFICATION_PREFERENCES };
+    }
+    return {
+      tradePush: row.tradePush,
+      disputePush: row.disputePush,
+      registrationPush: row.registrationPush,
+    };
+  }
+
+  async updatePreferences(
+    userId: string,
+    patch: Partial<NotificationPreferences>,
+  ): Promise<NotificationPreferences> {
+    let row = await this.preferencesRepository.findOne({ where: { userId } });
+    if (!row) {
+      row = this.preferencesRepository.create({
+        userId,
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+      });
+    }
+    if (typeof patch.tradePush === 'boolean') {
+      row.tradePush = patch.tradePush;
+    }
+    if (typeof patch.disputePush === 'boolean') {
+      row.disputePush = patch.disputePush;
+    }
+    if (typeof patch.registrationPush === 'boolean') {
+      row.registrationPush = patch.registrationPush;
+    }
+    const saved = await this.preferencesRepository.save(row);
+    return {
+      tradePush: saved.tradePush,
+      disputePush: saved.disputePush,
+      registrationPush: saved.registrationPush,
+    };
+  }
 
   async createEventWithRecipientsInTransaction(
     manager: EntityManager,
@@ -145,7 +195,13 @@ export class NotificationService {
     const { recipientUserIds, ...eventInput } = input;
     const event = await this.insertEvent(manager, eventInput);
     for (const recipientUserId of new Set(recipientUserIds)) {
-      await this.insertRecipient(manager, event, recipientUserId);
+      await this.insertRecipient(manager, event, recipientUserId, {
+        recipientRole: null,
+        title: event.title,
+        message: event.message,
+        actionPath: event.actionPath,
+        payload: event.payload ?? {},
+      });
     }
     return event;
   }
@@ -420,18 +476,45 @@ export class NotificationService {
     recipientUserId: string,
     payload: TradePushPayload,
   ): Promise<void> {
+    const preferences = await this.resolvePreferencesInManager(
+      manager,
+      recipientUserId,
+    );
+    const pushAllowed = isPushAllowedByPreferences(
+      preferences,
+      event.eventType,
+    );
     const outboxRepository = manager.getRepository(NotificationOutboxEntity);
     await outboxRepository.save(
       outboxRepository.create({
         notificationEventId: event.id,
         recipientUserId,
-        status: NotificationOutboxStatus.PENDING,
+        status: pushAllowed
+          ? NotificationOutboxStatus.PENDING
+          : NotificationOutboxStatus.SKIPPED,
         attemptCount: 0,
         nextAttemptAt: new Date(),
-        lastError: null,
+        lastError: pushAllowed ? null : 'PREFERENCE_DISABLED',
         payload,
       }),
     );
+  }
+
+  private async resolvePreferencesInManager(
+    manager: EntityManager,
+    userId: string,
+  ): Promise<NotificationPreferences> {
+    const row = await manager
+      .getRepository(UserNotificationPreferencesEntity)
+      .findOne({ where: { userId } });
+    if (!row) {
+      return { ...DEFAULT_NOTIFICATION_PREFERENCES };
+    }
+    return {
+      tradePush: row.tradePush,
+      disputePush: row.disputePush,
+      registrationPush: row.registrationPush,
+    };
   }
 
   private isUniqueViolation(error: unknown): boolean {
@@ -462,6 +545,59 @@ export class NotificationService {
       referenceType: NotificationReferenceType.USER,
       referenceId: params.applicantUserId,
       actionPath: `/admin/users/${params.applicantUserId}/approval`,
+      recipientUserIds: params.recipientUserIds,
+    });
+  }
+
+  /** 계좌 변경 신청 → ACTIVE ADMIN/SYS_ADMIN. 관리자 0명이면 no-op. */
+  async notifyBankAccountChangeRequested(params: {
+    applicantUserId: string;
+    bankAccountId: string;
+    recipientUserIds: string[];
+  }): Promise<void> {
+    if (params.recipientUserIds.length === 0) {
+      return;
+    }
+    const policy = getNotificationPolicy(
+      NotificationEventType.BANK_ACCOUNT_CHANGE_REQUESTED,
+    );
+    await this.createInAppEvent({
+      eventType: policy.eventType,
+      priority: policy.priority,
+      title: policy.title,
+      message: policy.body,
+      actorUserId: params.applicantUserId,
+      referenceType: NotificationReferenceType.USER,
+      referenceId: params.applicantUserId,
+      actionPath: `/users/${params.applicantUserId}?tab=accountReview`,
+      payload: { bankAccountId: params.bankAccountId },
+      recipientUserIds: params.recipientUserIds,
+    });
+  }
+
+  /** 업체 전환 대사 필요 → ACTIVE ADMIN/SYS_ADMIN. */
+  async notifyPartnerReconRequired(params: {
+    partnerId: string;
+    exchangeId: string;
+    recipientUserIds: string[];
+    actorUserId?: string | null;
+  }): Promise<void> {
+    if (params.recipientUserIds.length === 0) {
+      return;
+    }
+    const policy = getNotificationPolicy(
+      NotificationEventType.PARTNER_RECON_REQUIRED,
+    );
+    await this.createInAppEvent({
+      eventType: policy.eventType,
+      priority: policy.priority,
+      title: policy.title,
+      message: policy.body,
+      actorUserId: params.actorUserId ?? null,
+      referenceType: NotificationReferenceType.PARTNER_EXCHANGE,
+      referenceId: params.exchangeId,
+      actionPath: `/partners/${params.partnerId}/exchanges/${params.exchangeId}/recon`,
+      payload: { partnerId: params.partnerId },
       recipientUserIds: params.recipientUserIds,
     });
   }
