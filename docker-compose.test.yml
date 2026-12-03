@@ -1,0 +1,30 @@
+# TQ-1 Integration 전용 Postgres — 개발 `docker-compose.yml`(brit / 5432)과 격리.
+services:
+  postgres-int:
+    image: postgres:17
+    container_name: brit-postgres-int
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_USER: brit_int
+      POSTGRES_PASSWORD: brit_int
+      POSTGRES_DB: brit_int
+
+    ports:
+      - "5433:5432"
+
+    volumes:
+      - brit-postgres-int-data:/var/lib/postgresql/data
+
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U brit_int -d brit_int",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  brit-postgres-int-data:
