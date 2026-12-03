@@ -2,7 +2,9 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 import { GenderCode } from '../domain/enums/gender-code.enum';
 import { MobileCarrier } from '../domain/enums/mobile-carrier.enum';
+import { UserBankAccountStatus } from '../domain/enums/user-bank-account-status.enum';
 import { UserStatus } from '../domain/enums/user-status.enum';
+import { AdminWalletStatusView } from './admin-user-ops-snapshot.dto';
 
 export class AdminUserListItemDto {
   @ApiProperty()
@@ -28,6 +30,20 @@ export class AdminUserListItemDto {
 
   @ApiPropertyOptional({ nullable: true })
   nickname!: string | null;
+
+  /** ACTIVE 계좌 status. 없으면 가입용 PENDING_APPROVAL, 그것도 없으면 null (추정 금지) */
+  @ApiPropertyOptional({
+    enum: UserBankAccountStatus,
+    nullable: true,
+  })
+  bankStatus!: UserBankAccountStatus | null;
+
+  @ApiProperty({ enum: AdminWalletStatusView })
+  walletStatus!: AdminWalletStatusView;
+
+  /** PENDING_APPROVAL + replacesBankAccountId (계좌 변경 신청) */
+  @ApiProperty()
+  pendingBankAccountChange!: boolean;
 }
 
 export class AdminUserDetailDto extends AdminUserListItemDto {

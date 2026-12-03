@@ -4,11 +4,14 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuthGuardsModule } from '../auth/auth-guards.module';
 import { AuthModule } from '../auth/auth.module';
 import { AdminsModule } from '../admins/admins.module';
+import { BanksModule } from '../banks/banks.module';
 import { CoinsModule } from '../coins/coins.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { PartnersModule } from '../partners/partners.module';
 import { AdminOpsSummaryController } from './admin-ops-summary.controller';
 import { AdminUserApprovalsController } from './admin-user-approvals.controller';
 import { AdminUserController } from './admin-user.controller';
+import { MeBankAccountsController } from './me-bank-accounts.controller';
 import { UserApprovalReviewEntity } from './infrastructure/entities/user-approval-review.entity';
 import { UserBankAccountReviewEntity } from './infrastructure/entities/user-bank-account-review.entity';
 import { UserBankAccountEntity } from './infrastructure/entities/user-bank-account.entity';
@@ -35,11 +38,15 @@ import { UserService } from './user.service';
     ]),
     NotificationsModule,
     CoinsModule,
+    // Auth→Banks→Admins→Users 순환 로드 시 BanksModule이 아직 undefined일 수 있음
+    forwardRef(() => BanksModule),
     AuthGuardsModule,
     forwardRef(() => AuthModule),
     forwardRef(() => AdminsModule),
+    forwardRef(() => PartnersModule),
   ],
   controllers: [
+    MeBankAccountsController,
     AdminUserApprovalsController,
     AdminUserController,
     AdminOpsSummaryController,

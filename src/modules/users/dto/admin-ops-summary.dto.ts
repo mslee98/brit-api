@@ -18,4 +18,19 @@ export class AdminOpsSummaryDto {
 
   @ApiProperty({ description: '입금 확인 전 충전 요청 수' })
   pendingCoinPurchases!: number;
+
+  @ApiProperty({
+    description: 'ACTIVE 사용자 계좌 변경 승인 대기 수 (replaces 있는 PENDING)',
+  })
+  pendingBankAccountChanges!: number;
+
+  @ApiProperty({
+    description: 'RECONCILIATION_REQUIRED 상태 업체 전환 수',
+  })
+  reconQueueCount!: number;
+
+  @ApiProperty({
+    description: 'PAYMENT_TIMEOUT 상태 거래 수',
+  })
+  timedOutTrades!: number;
 }

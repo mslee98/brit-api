@@ -1,7 +1,14 @@
 import { Inject, Injectable, forwardRef } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, In, Not, Repository } from 'typeorm';
+import {
+  DataSource,
+  EntityManager,
+  In,
+  Not,
+  QueryFailedError,
+  Repository,
+} from 'typeorm';
 
 import {
   buildPaginationMeta,
@@ -20,18 +27,22 @@ import { AuditTargetType } from '../admins/domain/enums/audit-target-type.enum';
 import { AuthService } from '../auth/auth.service';
 import { UpdateRegistrationDto } from '../auth/dto/update-registration.dto';
 import { AuthDomainException } from '../auth/exceptions/auth.exceptions';
+import { BanksService } from '../banks/banks.service';
 import { BankEntity } from '../banks/infrastructure/entities/bank.entity';
 import { CoinService } from '../coins/coin.service';
 import { CoinPurchaseStatus } from '../coins/domain/enums/coin-purchase-status.enum';
 import { CoinWalletStatus } from '../coins/domain/enums/coin-wallet-status.enum';
 import { CoinPurchaseEntity } from '../coins/infrastructure/entities/coin-purchase.entity';
 import { CoinWalletResponseDto } from '../coins/dto/coin-response.dto';
+import { UserCoinWalletEntity } from '../coins/infrastructure/entities/user-coin-wallet.entity';
 import { NotificationEventType } from '../notifications/domain/enums/notification-event-type.enum';
 import { NotificationReferenceType } from '../notifications/domain/enums/notification-reference-type.enum';
 import { NotificationService } from '../notifications/notification.service';
 import { TradeDisputeResolution } from '../trades/domain/enums/trade-dispute-resolution.enum';
 import { TradeDisputeStatus } from '../trades/domain/enums/trade-dispute-status.enum';
 import { TradeStatus } from '../trades/domain/enums/trade-status.enum';
+import { PartnerExchangeStatus } from '../partners/domain/enums/partner-exchange-status.enum';
+import { PartnerExchangeEntity } from '../partners/infrastructure/entities/partner-exchange.entity';
 import { TradeDisputeEntity } from '../trades/infrastructure/entities/trade-dispute.entity';
 import { TradeEntity } from '../trades/infrastructure/entities/trade.entity';
 import {
@@ -47,6 +58,11 @@ import { RoleGrantStatus } from './domain/enums/role-grant-status.enum';
 import { UserBankAccountStatus } from './domain/enums/user-bank-account-status.enum';
 import { UserRole } from './domain/enums/user-role.enum';
 import { UserStatus } from './domain/enums/user-status.enum';
+import {
+  AdminBankAccountReviewListItemDto,
+  AdminBankAccountSummaryDto,
+  SearchAdminBankAccountReviewsDto,
+} from './dto/admin-bank-account-review.dto';
 import { AdminOpsSummaryDto } from './dto/admin-ops-summary.dto';
 import {
   AdminUserDetailDto,
@@ -67,6 +83,8 @@ import {
 } from './dto/approve-user-registration.dto';
 import { SearchAdminUsersDto } from './dto/search-admin-users.dto';
 import { maskNickname } from './utils/nickname-mask.util';
+import { RejectBankAccountChangeDto } from './dto/reject-bank-account-change.dto';
+import { RequestBankAccountChangeDto } from './dto/request-bank-account-change.dto';
 import { SearchRegistrationReviewsDto } from './dto/search-registration-reviews.dto';
 import {
   UserApprovalDetailDto,
@@ -74,6 +92,7 @@ import {
 } from './dto/user-approval-response.dto';
 import { UserAdminDomainException } from './exceptions/user-admin.exceptions';
 import { UserApprovalDomainException } from './exceptions/user-approval.exceptions';
+import { UserBankAccountDomainException } from './exceptions/user-bank-account.exceptions';
 import { UserApprovalReviewEntity } from './infrastructure/entities/user-approval-review.entity';
 import { UserBankAccountReviewEntity } from './infrastructure/entities/user-bank-account-review.entity';
 import { UserBankAccountEntity } from './infrastructure/entities/user-bank-account.entity';
@@ -142,6 +161,7 @@ export class UserService {
     private readonly configService: ConfigService,
     private readonly notificationService: NotificationService,
     private readonly coinService: CoinService,
+    private readonly banksService: BanksService,
     @Inject(forwardRef(() => AuthService))
     private readonly authService: AuthService,
     @Inject(forwardRef(() => AuditLogService))
@@ -170,6 +190,31 @@ export class UserService {
     return count > 0;
   }
 
+  async existsByPhoneE164(phoneE164: string): Promise<boolean> {
+    const count = await this.userRepository.count({
+      where: { phoneE164 },
+    });
+    return count > 0;
+  }
+
+  async existsByResidentRegistrationNumber(
+    residentRegistrationNumber: string,
+  ): Promise<boolean> {
+    const count = await this.profileRepository.count({
+      where: { residentRegistrationNumber },
+    });
+    return count > 0;
+  }
+
+  async existsByAccountNumberHash(
+    accountNumberHash: string,
+  ): Promise<boolean> {
+    const count = await this.bankAccountRepository.count({
+      where: { accountNumberHash },
+    });
+    return count > 0;
+  }
+
   async findByLoginId(loginId: string): Promise<UserEntity | null> {
     return this.userRepository.findOne({
       where: { loginId: loginId.toLowerCase() },
@@ -178,6 +223,55 @@ export class UserService {
 
   async findById(userId: string): Promise<UserEntity | null> {
     return this.userRepository.findOne({ where: { id: userId } });
+  }
+
+  /**
+   * 아이디 찾기용 후보. WITHDRAWN 제외.
+   * phoneE164 + profile name + birthDate 일치.
+   */
+  async findUserForLoginIdLookup(
+    phoneE164: string,
+    name: string,
+    birthDate: string,
+  ): Promise<{ id: string; loginId: string } | null> {
+    const row = await this.userRepository
+      .createQueryBuilder('user')
+      .innerJoin(UserProfileEntity, 'profile', 'profile.user_id = user.id')
+      .where('user.phone_e164 = :phoneE164', { phoneE164 })
+      .andWhere('profile.name = :name', { name: name.trim() })
+      .andWhere('profile.birth_date = :birthDate', { birthDate })
+      .andWhere('user.status <> :withdrawn', {
+        withdrawn: UserStatus.WITHDRAWN,
+      })
+      .select('user.id', 'id')
+      .addSelect('user.login_id', 'loginId')
+      .getRawOne<{ id: string; loginId: string }>();
+
+    if (!row?.id || !row.loginId) {
+      return null;
+    }
+    return { id: row.id, loginId: row.loginId };
+  }
+
+  /**
+   * 아이디 찾기 계좌 끝자리 검증용 암호문.
+   * ACTIVE 우선, 없으면 최근 신청 1건.
+   */
+  async getBankAccountEncryptedForLookup(
+    userId: string,
+  ): Promise<Buffer | null> {
+    const active = await this.bankAccountRepository.findOne({
+      where: { userId, status: UserBankAccountStatus.ACTIVE },
+      order: { activatedAt: 'DESC' },
+    });
+    if (active?.accountNumberEncrypted) {
+      return active.accountNumberEncrypted;
+    }
+    const latest = await this.bankAccountRepository.findOne({
+      where: { userId },
+      order: { requestedAt: 'DESC' },
+    });
+    return latest?.accountNumberEncrypted ?? null;
   }
 
   async getNicknameByUserId(userId: string): Promise<string | null> {
@@ -1124,12 +1218,133 @@ export class UserService {
       );
     }
 
+    this.applyAdminUserListFilters(qb, query);
+
     const [users, totalItems] = await qb.getManyAndCount();
+    const userIds = users.map((user) => user.id);
+    const statusByUserId = new Map(
+      users.map((user) => [user.id, user.status] as const),
+    );
+    const listExtrasByUserId = await this.loadAdminListExtrasByUserIds(
+      userIds,
+      statusByUserId,
+    );
 
     return {
-      items: users.map((user) => this.toAdminListItem(user, user.profile)),
+      items: users.map((user) =>
+        this.toAdminListItem(
+          user,
+          user.profile,
+          listExtrasByUserId.get(user.id) ?? {
+            bankStatus: null,
+            walletStatus: mapWalletStatus(user.status, null),
+            pendingBankAccountChange: false,
+          },
+        ),
+      ),
       pagination: buildPaginationMeta(page, size, totalItems),
     };
+  }
+
+  /**
+   * 목록 extras와 같은 의미로 bank/wallet/needsAction을 DB에서 거른다.
+   * (페이지 total이 맞도록 배치 후 필터하지 않음)
+   */
+  private applyAdminUserListFilters(
+    qb: ReturnType<Repository<UserEntity>['createQueryBuilder']>,
+    query: SearchAdminUsersDto,
+  ): void {
+    const hasActiveBank = `EXISTS (
+      SELECT 1 FROM user_bank_accounts uba_active
+      WHERE uba_active.user_id = user.id
+        AND uba_active.status = :filterBankActive
+    )`;
+    const hasRegistrationPendingBank = `EXISTS (
+      SELECT 1 FROM user_bank_accounts uba_reg
+      WHERE uba_reg.user_id = user.id
+        AND uba_reg.status = :filterBankPending
+        AND uba_reg.replaces_bank_account_id IS NULL
+    )`;
+    const hasPendingBankChange = `EXISTS (
+      SELECT 1 FROM user_bank_accounts uba_chg
+      WHERE uba_chg.user_id = user.id
+        AND uba_chg.status = :filterBankPending
+        AND uba_chg.replaces_bank_account_id IS NOT NULL
+    )`;
+    const walletLockedByRow = `EXISTS (
+      SELECT 1 FROM user_coin_wallets ucw
+      WHERE ucw.user_id = user.id
+        AND ucw.status IN (:...filterWalletLockedStatuses)
+    )`;
+    const isWalletLocked = `(
+      user.status = :filterUserSuspended
+      OR ${walletLockedByRow}
+    )`;
+    const isWalletRestricted = `(
+      user.status IN (:...filterUserRestricted)
+      AND NOT (${isWalletLocked})
+    )`;
+    const isWalletNormal = `(
+      NOT (${isWalletLocked})
+      AND NOT (user.status IN (:...filterUserRestricted))
+    )`;
+
+    const params: Record<string, unknown> = {
+      filterBankActive: UserBankAccountStatus.ACTIVE,
+      filterBankPending: UserBankAccountStatus.PENDING_APPROVAL,
+      filterWalletLockedStatuses: [
+        CoinWalletStatus.SUSPENDED,
+        CoinWalletStatus.CLOSED,
+      ],
+      filterUserSuspended: UserStatus.SUSPENDED,
+      filterUserRestricted: [UserStatus.PENDING, UserStatus.REJECTED],
+    };
+
+    if (query.bankStatus === UserBankAccountStatus.ACTIVE) {
+      qb.andWhere(hasActiveBank, params);
+    } else if (query.bankStatus === UserBankAccountStatus.PENDING_APPROVAL) {
+      qb.andWhere(
+        `(NOT ${hasActiveBank} AND ${hasRegistrationPendingBank})`,
+        params,
+      );
+    } else if (query.bankStatus) {
+      // list extras가 ACTIVE/가입 PENDING만 채우므로 그 외 status는
+      // ACTIVE·가입 PENDING이 없고 해당 status 계좌가 있을 때
+      qb.andWhere(
+        `(NOT ${hasActiveBank}
+          AND NOT ${hasRegistrationPendingBank}
+          AND EXISTS (
+            SELECT 1 FROM user_bank_accounts uba_st
+            WHERE uba_st.user_id = user.id
+              AND uba_st.status = :filterBankStatusExact
+          ))`,
+        { ...params, filterBankStatusExact: query.bankStatus },
+      );
+    }
+
+    if (query.walletStatus === AdminWalletStatusView.LOCKED) {
+      qb.andWhere(isWalletLocked, params);
+    } else if (query.walletStatus === AdminWalletStatusView.RESTRICTED) {
+      qb.andWhere(isWalletRestricted, params);
+    } else if (query.walletStatus === AdminWalletStatusView.NORMAL) {
+      qb.andWhere(isWalletNormal, params);
+    }
+
+    const needsActionClause = `(
+      user.status IN (:...filterNeedsActionStatuses)
+      OR ${hasPendingBankChange}
+      OR ${isWalletLocked}
+    )`;
+    const needsActionParams = {
+      ...params,
+      filterNeedsActionStatuses: [UserStatus.PENDING, UserStatus.SUSPENDED],
+    };
+
+    if (query.needsAction === true) {
+      qb.andWhere(needsActionClause, needsActionParams);
+    } else if (query.needsAction === false) {
+      qb.andWhere(`NOT ${needsActionClause}`, needsActionParams);
+    }
   }
 
   async getAdminUserDetail(userId: string): Promise<AdminUserDetailDto> {
@@ -1140,7 +1355,84 @@ export class UserService {
     if (!user?.profile) {
       throw UserAdminDomainException.notFound();
     }
-    return this.toAdminDetail(user, user.profile);
+    const extras =
+      (
+        await this.loadAdminListExtrasByUserIds(
+          [userId],
+          new Map([[userId, user.status]]),
+        )
+      ).get(userId) ?? {
+        bankStatus: null,
+        walletStatus: mapWalletStatus(user.status, null),
+        pendingBankAccountChange: false,
+      };
+    return this.toAdminDetail(user, user.profile, extras);
+  }
+
+  async listAdminBankAccountReviews(
+    query: SearchAdminBankAccountReviewsDto,
+  ): Promise<{
+    items: AdminBankAccountReviewListItemDto[];
+    pagination: PaginationMeta;
+  }> {
+    const page = query.page ?? 1;
+    const size = query.size ?? 20;
+    const status =
+      query.status ?? UserBankAccountStatus.PENDING_APPROVAL;
+
+    // 계좌 변경만: replaces 있는 PENDING (가입 심사 PENDING 제외)
+    const qb = this.bankAccountRepository
+      .createQueryBuilder('account')
+      .innerJoinAndSelect('account.user', 'user')
+      .leftJoinAndSelect('user.profile', 'profile')
+      .leftJoinAndSelect('account.bank', 'bank')
+      .where('account.status = :status', { status })
+      .andWhere('account.replacesBankAccountId IS NOT NULL')
+      .orderBy('account.requestedAt', 'ASC')
+      .addOrderBy('account.id', 'ASC')
+      .skip((page - 1) * size)
+      .take(size);
+
+    const [rows, totalItems] = await qb.getManyAndCount();
+
+    const replaceIds = rows
+      .map((row) => row.replacesBankAccountId)
+      .filter((id): id is string => Boolean(id));
+    const activeById = new Map<string, UserBankAccountEntity>();
+    if (replaceIds.length > 0) {
+      const actives = await this.bankAccountRepository.find({
+        where: { id: In(replaceIds) },
+        relations: { bank: true },
+      });
+      for (const active of actives) {
+        activeById.set(active.id, active);
+      }
+    }
+
+    return {
+      items: rows.map((row) => {
+        const active = row.replacesBankAccountId
+          ? (activeById.get(row.replacesBankAccountId) ?? null)
+          : null;
+        return {
+          userId: row.userId,
+          loginId: row.user.loginId,
+          name: row.user.profile?.name ?? row.holderName,
+          nickname: row.user.profile?.nickname ?? null,
+          bankAccountId: row.id,
+          bankCode: row.bankCode,
+          bankName: row.bank?.name ?? null,
+          accountNumberMasked: row.accountNumberMasked,
+          holderName: row.holderName,
+          replacesBankAccountId: row.replacesBankAccountId,
+          activeBankAccount: active
+            ? this.toBankAccountSummary(active, active.bank?.name ?? null)
+            : null,
+          requestedAt: row.requestedAt,
+        };
+      }),
+      pagination: buildPaginationMeta(page, size, totalItems),
+    };
   }
 
   async getAdminOpsSnapshot(
@@ -1153,53 +1445,60 @@ export class UserService {
       throw UserAdminDomainException.notFound();
     }
 
-    const [wallet, bankAccount, tradeRows, disputeRows, forceCompletedDisputes, activeSessions] =
-      await Promise.all([
-        this.coinService.findWallet(userId),
-        this.findLatestBankAccount(userId),
-        this.dataSource
-          .getRepository(TradeEntity)
-          .createQueryBuilder('trade')
-          .select('trade.status', 'status')
-          .addSelect('COUNT(*)', 'count')
-          .addSelect('COALESCE(SUM(trade.paymentAmount), 0)', 'paymentSum')
-          .where(
-            'trade.buyer_user_id = :userId OR trade.seller_user_id = :userId',
-            { userId },
-          )
-          .groupBy('trade.status')
-          .getRawMany<{
-            status: TradeStatus;
-            count: string;
-            paymentSum: string;
-          }>(),
-        this.dataSource
-          .getRepository(TradeDisputeEntity)
-          .createQueryBuilder('dispute')
-          .innerJoin('dispute.trade', 'trade')
-          .select('dispute.status', 'status')
-          .addSelect('COUNT(*)', 'count')
-          .where(
-            'trade.buyer_user_id = :userId OR trade.seller_user_id = :userId',
-            { userId },
-          )
-          .groupBy('dispute.status')
-          .getRawMany<{ status: TradeDisputeStatus; count: string }>(),
-        // Inspector 강제 처리: resolution=FORCE_COMPLETE 건수 (status 집계와 별도)
-        this.dataSource
-          .getRepository(TradeDisputeEntity)
-          .createQueryBuilder('dispute')
-          .innerJoin('dispute.trade', 'trade')
-          .where(
-            'trade.buyer_user_id = :userId OR trade.seller_user_id = :userId',
-            { userId },
-          )
-          .andWhere('dispute.resolution = :resolution', {
-            resolution: TradeDisputeResolution.FORCE_COMPLETE,
-          })
-          .getCount(),
-        this.authService.countActiveSessions(userId),
-      ]);
+    const [
+      wallet,
+      activeBankAccount,
+      pendingBankAccount,
+      tradeRows,
+      disputeRows,
+      forceCompletedDisputes,
+      activeSessions,
+    ] = await Promise.all([
+      this.coinService.findWallet(userId),
+      this.findActiveBankAccount(userId),
+      this.findPendingBankAccountChange(userId),
+      this.dataSource
+        .getRepository(TradeEntity)
+        .createQueryBuilder('trade')
+        .select('trade.status', 'status')
+        .addSelect('COUNT(*)', 'count')
+        .addSelect('COALESCE(SUM(trade.paymentAmount), 0)', 'paymentSum')
+        .where(
+          'trade.buyer_user_id = :userId OR trade.seller_user_id = :userId',
+          { userId },
+        )
+        .groupBy('trade.status')
+        .getRawMany<{
+          status: TradeStatus;
+          count: string;
+          paymentSum: string;
+        }>(),
+      this.dataSource
+        .getRepository(TradeDisputeEntity)
+        .createQueryBuilder('dispute')
+        .innerJoin('dispute.trade', 'trade')
+        .select('dispute.status', 'status')
+        .addSelect('COUNT(*)', 'count')
+        .where(
+          'trade.buyer_user_id = :userId OR trade.seller_user_id = :userId',
+          { userId },
+        )
+        .groupBy('dispute.status')
+        .getRawMany<{ status: TradeDisputeStatus; count: string }>(),
+      this.dataSource
+        .getRepository(TradeDisputeEntity)
+        .createQueryBuilder('dispute')
+        .innerJoin('dispute.trade', 'trade')
+        .where(
+          'trade.buyer_user_id = :userId OR trade.seller_user_id = :userId',
+          { userId },
+        )
+        .andWhere('dispute.resolution = :resolution', {
+          resolution: TradeDisputeResolution.FORCE_COMPLETE,
+        })
+        .getCount(),
+      this.authService.countActiveSessions(userId),
+    ]);
 
     const walletDto = wallet
       ? CoinWalletResponseDto.from(wallet)
@@ -1213,10 +1512,29 @@ export class UserService {
     const tradeSummary = summarizeAdminTradeRows(tradeRows);
     const disputeSummary = summarizeAdminDisputeRows(disputeRows);
 
-    const bank = bankAccount
-      ? await this.dataSource.getRepository(BankEntity).findOne({
-          where: { code: bankAccount.bankCode },
-        })
+    const bankCodes = [
+      activeBankAccount?.bankCode,
+      pendingBankAccount?.bankCode,
+    ].filter((code): code is string => Boolean(code));
+    const banks =
+      bankCodes.length === 0
+        ? []
+        : await this.dataSource.getRepository(BankEntity).find({
+            where: { code: In([...new Set(bankCodes)]) },
+          });
+    const bankNameByCode = new Map(banks.map((b) => [b.code, b.name]));
+
+    const activeSummary = activeBankAccount
+      ? this.toBankAccountSummary(
+          activeBankAccount,
+          bankNameByCode.get(activeBankAccount.bankCode) ?? null,
+        )
+      : null;
+    const pendingSummary = pendingBankAccount
+      ? this.toBankAccountSummary(
+          pendingBankAccount,
+          bankNameByCode.get(pendingBankAccount.bankCode) ?? null,
+        )
       : null;
 
     const recentActivities = user.lastLoginAt
@@ -1232,7 +1550,7 @@ export class UserService {
     return {
       userId,
       bankStatus:
-        bankAccount?.status ??
+        activeBankAccount?.status ??
         (user.status === UserStatus.PENDING
           ? UserBankAccountStatus.PENDING_APPROVAL
           : user.status === UserStatus.REJECTED
@@ -1260,8 +1578,10 @@ export class UserService {
       lifetimeDisputes: disputeSummary.lifetimeDisputes,
       activeSessions,
       needsPinUnlock: false,
-      bankName: bank?.name ?? null,
-      accountNumberMasked: bankAccount?.accountNumberMasked ?? null,
+      bankName: activeSummary?.bankName ?? null,
+      accountNumberMasked: activeSummary?.accountNumberMasked ?? null,
+      activeBankAccount: activeSummary,
+      pendingBankAccount: pendingSummary,
       recentActivities,
     };
   }
@@ -1279,6 +1599,9 @@ export class UserService {
       unassignedDisputes,
       pendingRegistrations,
       pendingCoinPurchases,
+      pendingBankAccountChanges,
+      reconQueueCount,
+      timedOutTrades,
     ] = await Promise.all([
       this.dataSource.getRepository(TradeEntity).count({
         where: { status: Not(In(closedTrades)) },
@@ -1293,6 +1616,19 @@ export class UserService {
       this.dataSource.getRepository(CoinPurchaseEntity).count({
         where: { status: CoinPurchaseStatus.PENDING },
       }),
+      this.bankAccountRepository
+        .createQueryBuilder('account')
+        .where('account.status = :status', {
+          status: UserBankAccountStatus.PENDING_APPROVAL,
+        })
+        .andWhere('account.replacesBankAccountId IS NOT NULL')
+        .getCount(),
+      this.dataSource.getRepository(PartnerExchangeEntity).count({
+        where: { status: PartnerExchangeStatus.RECONCILIATION_REQUIRED },
+      }),
+      this.dataSource.getRepository(TradeEntity).count({
+        where: { status: TradeStatus.PAYMENT_TIMEOUT },
+      }),
     ]);
 
     return {
@@ -1302,16 +1638,56 @@ export class UserService {
       unassignedDisputes,
       pendingRegistrations,
       pendingCoinPurchases,
+      pendingBankAccountChanges,
+      reconQueueCount,
+      timedOutTrades,
+    };
+  }
+
+  private async findActiveBankAccount(
+    userId: string,
+  ): Promise<UserBankAccountEntity | null> {
+    return this.bankAccountRepository.findOne({
+      where: { userId, status: UserBankAccountStatus.ACTIVE },
+      order: { activatedAt: 'DESC' },
+    });
+  }
+
+  /** ACTIVE 사용자의 계좌 변경 신청만 (가입 PENDING 제외) */
+  private async findPendingBankAccountChange(
+    userId: string,
+  ): Promise<UserBankAccountEntity | null> {
+    return this.bankAccountRepository
+      .createQueryBuilder('account')
+      .where('account.userId = :userId', { userId })
+      .andWhere('account.status = :status', {
+        status: UserBankAccountStatus.PENDING_APPROVAL,
+      })
+      .andWhere('account.replacesBankAccountId IS NOT NULL')
+      .orderBy('account.requestedAt', 'DESC')
+      .getOne();
+  }
+
+  private toBankAccountSummary(
+    account: UserBankAccountEntity,
+    bankName: string | null,
+  ): AdminBankAccountSummaryDto {
+    return {
+      id: account.id,
+      bankCode: account.bankCode,
+      bankName,
+      accountNumberMasked: account.accountNumberMasked,
+      status: account.status,
+      holderName: account.holderName,
+      requestedAt: account.requestedAt,
+      replacesBankAccountId: account.replacesBankAccountId,
     };
   }
 
   private async findLatestBankAccount(
     userId: string,
   ): Promise<UserBankAccountEntity | null> {
-    const active = await this.bankAccountRepository.findOne({
-      where: { userId, status: UserBankAccountStatus.ACTIVE },
-      order: { activatedAt: 'DESC' },
-    });
+    const active = await this.findActiveBankAccount(userId);
     if (active) return active;
     return this.bankAccountRepository.findOne({
       where: { userId },
@@ -1482,9 +1858,382 @@ export class UserService {
     await this.userRepository.update(userId, { lastLoginAt: new Date() });
   }
 
+  async updatePasswordHash(
+    userId: string,
+    passwordHash: string,
+  ): Promise<void> {
+    await this.userRepository.update(userId, { passwordHash });
+  }
+
+  /** 거래 PIN 해시 갱신 + 실패 카운트·잠금 초기화 */
+  async updatePinHash(userId: string, pinHash: string): Promise<void> {
+    await this.profileRepository.update(
+      { userId },
+      {
+        pinHash,
+        pinFailedCount: 0,
+        pinLockedUntil: null,
+      },
+    );
+  }
+
+  /**
+   * ACTIVE 사용자 계좌 변경 신청.
+   * 기존 ACTIVE는 유지하고 PENDING_APPROVAL 행을 추가한다.
+   */
+  async requestBankAccountChange(
+    userId: string,
+    dto: RequestBankAccountChangeDto,
+  ): Promise<{
+    id: string;
+    status: UserBankAccountStatus;
+    bankCode: string;
+    accountNumberMasked: string;
+  }> {
+    const user = await this.userRepository.findOne({ where: { id: userId } });
+    if (!user || user.status !== UserStatus.ACTIVE) {
+      throw UserBankAccountDomainException.userNotActive();
+    }
+
+    await this.verifyTransactionPin(userId, dto.pin);
+
+    const pending = await this.bankAccountRepository.findOne({
+      where: { userId, status: UserBankAccountStatus.PENDING_APPROVAL },
+    });
+    if (pending) {
+      throw UserBankAccountDomainException.changePending();
+    }
+
+    const active = await this.bankAccountRepository.findOne({
+      where: { userId, status: UserBankAccountStatus.ACTIVE },
+      order: { activatedAt: 'DESC' },
+    });
+    if (!active) {
+      throw UserBankAccountDomainException.activeAccountRequired();
+    }
+
+    const bank = await this.banksService.findActiveByCode(dto.bankCode);
+    if (!bank) {
+      throw AuthDomainException.invalidBankCode();
+    }
+
+    const profile = await this.profileRepository.findOne({
+      where: { userId },
+      select: ['name'],
+    });
+    if (!profile?.name?.trim()) {
+      throw UserBankAccountDomainException.userNotActive();
+    }
+
+    const accountNumber = dto.accountNumber.replace(/\D/g, '');
+    if (accountNumber.length < 10) {
+      throw AuthDomainException.invalidAccountNumber();
+    }
+
+    const identityPepper =
+      this.configService.getOrThrow<string>('IDENTITY_PEPPER');
+    const encryptionKey = this.configService.getOrThrow<string>(
+      'ACCOUNT_ENCRYPTION_KEY',
+    );
+    const accountNumberHash = hashAccountNumber(accountNumber, identityPepper);
+
+    try {
+      const created = this.bankAccountRepository.create({
+        userId,
+        bankCode: dto.bankCode,
+        accountNumberEncrypted: encryptAccountNumber(
+          accountNumber,
+          encryptionKey,
+        ),
+        accountNumberHash,
+        accountNumberMasked: maskAccountNumber(accountNumber),
+        holderName: profile.name.trim(),
+        status: UserBankAccountStatus.PENDING_APPROVAL,
+        replacesBankAccountId: active.id,
+      });
+      const saved = await this.bankAccountRepository.save(created);
+      try {
+        const adminIds = await this.findActiveAdminUserIds();
+        await this.notificationService.notifyBankAccountChangeRequested({
+          applicantUserId: userId,
+          bankAccountId: saved.id,
+          recipientUserIds: adminIds,
+        });
+      } catch (notifyError) {
+        // 알림 실패는 계좌 신청 성공을 막지 않음
+      }
+      return {
+        id: saved.id,
+        status: saved.status,
+        bankCode: saved.bankCode,
+        accountNumberMasked: saved.accountNumberMasked,
+      };
+    } catch (error) {
+      this.rethrowBankAccountUniqueViolation(error);
+      throw error;
+    }
+  }
+
+  /**
+   * ACTIVE 사용자 계좌 변경 승인.
+   * 새 계좌 ACTIVE, 이전 ACTIVE → RETIRED.
+   */
+  async approveBankAccountChange(
+    adminUserId: string,
+    userId: string,
+    bankAccountId: string,
+  ): Promise<{
+    id: string;
+    status: UserBankAccountStatus;
+    previousAccountStatus: UserBankAccountStatus | null;
+  }> {
+    return this.dataSource.transaction(async (manager) => {
+      const userRepository = manager.getRepository(UserEntity);
+      const bankAccountRepository = manager.getRepository(
+        UserBankAccountEntity,
+      );
+      const bankReviewRepository = manager.getRepository(
+        UserBankAccountReviewEntity,
+      );
+
+      const user = await userRepository.findOne({
+        where: { id: userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!user || user.status !== UserStatus.ACTIVE) {
+        throw UserBankAccountDomainException.userNotActive();
+      }
+
+      const pending = await bankAccountRepository.findOne({
+        where: { id: bankAccountId, userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!pending) {
+        throw UserBankAccountDomainException.notFound();
+      }
+      if (pending.status !== UserBankAccountStatus.PENDING_APPROVAL) {
+        throw UserBankAccountDomainException.notPendingChange();
+      }
+
+      const now = new Date();
+      let previousAccountStatus: UserBankAccountStatus | null = null;
+
+      if (pending.replacesBankAccountId) {
+        const previous = await bankAccountRepository.findOne({
+          where: {
+            id: pending.replacesBankAccountId,
+            userId,
+          },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (
+          previous &&
+          previous.status === UserBankAccountStatus.ACTIVE
+        ) {
+          const prevStatus = previous.status;
+          previous.status = UserBankAccountStatus.RETIRED;
+          previous.retiredAt = now;
+          await bankAccountRepository.save(previous);
+          previousAccountStatus = UserBankAccountStatus.RETIRED;
+
+          await bankReviewRepository.save(
+            bankReviewRepository.create({
+              bankAccountId: previous.id,
+              userId,
+              previousStatus: prevStatus,
+              decision: BankAccountReviewDecision.RETIRED,
+              resultingStatus: UserBankAccountStatus.RETIRED,
+              reviewedByUserId: adminUserId,
+              reviewReason: '계좌 변경 승인으로 교체',
+              reviewedAt: now,
+            }),
+          );
+        }
+      }
+
+      const pendingPrevious = pending.status;
+      pending.status = UserBankAccountStatus.ACTIVE;
+      pending.reviewedAt = now;
+      pending.reviewedByUserId = adminUserId;
+      pending.activatedAt = now;
+      pending.rejectionReason = null;
+      await bankAccountRepository.save(pending);
+
+      await bankReviewRepository.save(
+        bankReviewRepository.create({
+          bankAccountId: pending.id,
+          userId,
+          previousStatus: pendingPrevious,
+          decision: BankAccountReviewDecision.APPROVED,
+          resultingStatus: UserBankAccountStatus.ACTIVE,
+          reviewedByUserId: adminUserId,
+          reviewReason: null,
+          reviewedAt: now,
+        }),
+      );
+
+      return {
+        id: pending.id,
+        status: pending.status,
+        previousAccountStatus,
+      };
+    });
+  }
+
+  /** ACTIVE 사용자 계좌 변경 거절 — 이전 ACTIVE 유지 */
+  async rejectBankAccountChange(
+    adminUserId: string,
+    userId: string,
+    bankAccountId: string,
+    dto: RejectBankAccountChangeDto,
+  ): Promise<{ id: string; status: UserBankAccountStatus }> {
+    const reason = dto.reason.trim();
+    if (!reason) {
+      throw UserBankAccountDomainException.rejectionReasonRequired();
+    }
+
+    return this.dataSource.transaction(async (manager) => {
+      const bankAccountRepository = manager.getRepository(
+        UserBankAccountEntity,
+      );
+      const bankReviewRepository = manager.getRepository(
+        UserBankAccountReviewEntity,
+      );
+
+      const pending = await bankAccountRepository.findOne({
+        where: { id: bankAccountId, userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!pending) {
+        throw UserBankAccountDomainException.notFound();
+      }
+      if (pending.status !== UserBankAccountStatus.PENDING_APPROVAL) {
+        throw UserBankAccountDomainException.notPendingChange();
+      }
+
+      const now = new Date();
+      const previousStatus = pending.status;
+      pending.status = UserBankAccountStatus.REJECTED;
+      pending.reviewedAt = now;
+      pending.reviewedByUserId = adminUserId;
+      pending.rejectionReason = reason;
+      await bankAccountRepository.save(pending);
+
+      await bankReviewRepository.save(
+        bankReviewRepository.create({
+          bankAccountId: pending.id,
+          userId,
+          previousStatus,
+          decision: BankAccountReviewDecision.REJECTED,
+          resultingStatus: UserBankAccountStatus.REJECTED,
+          reviewedByUserId: adminUserId,
+          reviewReason: reason,
+          reviewedAt: now,
+        }),
+      );
+
+      return { id: pending.id, status: pending.status };
+    });
+  }
+
+  private rethrowBankAccountUniqueViolation(error: unknown): void {
+    if (!(error instanceof QueryFailedError)) {
+      return;
+    }
+    const driverError = error.driverError as {
+      code?: string;
+      constraint?: string;
+    };
+    if (driverError.code !== '23505') {
+      return;
+    }
+    if ((driverError.constraint ?? '').includes('account_number_hash')) {
+      throw AuthDomainException.accountNumberTaken();
+    }
+  }
+
+  private async loadAdminListExtrasByUserIds(
+    userIds: string[],
+    statusByUserId: Map<string, UserStatus>,
+  ): Promise<
+    Map<
+      string,
+      {
+        bankStatus: UserBankAccountStatus | null;
+        walletStatus: AdminWalletStatusView;
+        pendingBankAccountChange: boolean;
+      }
+    >
+  > {
+    const result = new Map<
+      string,
+      {
+        bankStatus: UserBankAccountStatus | null;
+        walletStatus: AdminWalletStatusView;
+        pendingBankAccountChange: boolean;
+      }
+    >();
+    if (userIds.length === 0) {
+      return result;
+    }
+
+    const [accounts, wallets] = await Promise.all([
+      this.bankAccountRepository.find({
+        where: { userId: In(userIds) },
+      }),
+      this.dataSource.getRepository(UserCoinWalletEntity).find({
+        where: { userId: In(userIds) },
+      }),
+    ]);
+
+    const walletByUserId = new Map(
+      wallets.map((wallet) => [wallet.userId, wallet] as const),
+    );
+
+    const accountsByUserId = new Map<string, UserBankAccountEntity[]>();
+    for (const account of accounts) {
+      const list = accountsByUserId.get(account.userId) ?? [];
+      list.push(account);
+      accountsByUserId.set(account.userId, list);
+    }
+
+    for (const userId of userIds) {
+      const userAccounts = accountsByUserId.get(userId) ?? [];
+      const active = userAccounts.find(
+        (account) => account.status === UserBankAccountStatus.ACTIVE,
+      );
+      const registrationPending = userAccounts.find(
+        (account) =>
+          account.status === UserBankAccountStatus.PENDING_APPROVAL &&
+          !account.replacesBankAccountId,
+      );
+      const pendingChange = userAccounts.some(
+        (account) =>
+          account.status === UserBankAccountStatus.PENDING_APPROVAL &&
+          Boolean(account.replacesBankAccountId),
+      );
+      const userStatus = statusByUserId.get(userId) ?? UserStatus.PENDING;
+      const wallet = walletByUserId.get(userId) ?? null;
+
+      result.set(userId, {
+        bankStatus:
+          active?.status ?? registrationPending?.status ?? null,
+        walletStatus: mapWalletStatus(userStatus, wallet?.status ?? null),
+        pendingBankAccountChange: pendingChange,
+      });
+    }
+
+    return result;
+  }
+
   private toAdminListItem(
     user: UserEntity,
     profile: UserProfileEntity,
+    extras: {
+      bankStatus: UserBankAccountStatus | null;
+      walletStatus: AdminWalletStatusView;
+      pendingBankAccountChange: boolean;
+    },
   ): AdminUserListItemDto {
     return {
       id: user.id,
@@ -1495,15 +2244,23 @@ export class UserService {
       lastLoginAt: user.lastLoginAt,
       name: profile.name,
       nickname: profile.nickname,
+      bankStatus: extras.bankStatus,
+      walletStatus: extras.walletStatus,
+      pendingBankAccountChange: extras.pendingBankAccountChange,
     };
   }
 
   private toAdminDetail(
     user: UserEntity,
     profile: UserProfileEntity,
+    extras: {
+      bankStatus: UserBankAccountStatus | null;
+      walletStatus: AdminWalletStatusView;
+      pendingBankAccountChange: boolean;
+    },
   ): AdminUserDetailDto {
     return {
-      ...this.toAdminListItem(user, profile),
+      ...this.toAdminListItem(user, profile, extras),
       residentRegistrationNumberMasked: maskResidentRegistrationNumber(
         profile.residentRegistrationNumber,
       ),

@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 import { UserBankAccountStatus } from '../domain/enums/user-bank-account-status.enum';
+import { AdminBankAccountSummaryDto } from './admin-bank-account-review.dto';
 
 /** 관리자 화면용 지갑 표시 상태 (원장 coin_wallet_status와 1:N 매핑) */
 export enum AdminWalletStatusView {
@@ -84,6 +85,14 @@ export class AdminUserOpsSnapshotDto {
 
   @ApiPropertyOptional({ nullable: true })
   accountNumberMasked!: string | null;
+
+  /** ACTIVE 계좌. bankStatus/bankName/accountNumberMasked 와 동일 기준 */
+  @ApiPropertyOptional({ type: AdminBankAccountSummaryDto, nullable: true })
+  activeBankAccount!: AdminBankAccountSummaryDto | null;
+
+  /** ACTIVE 사용자의 계좌 변경 신청 (PENDING_APPROVAL + replaces) */
+  @ApiPropertyOptional({ type: AdminBankAccountSummaryDto, nullable: true })
+  pendingBankAccount!: AdminBankAccountSummaryDto | null;
 
   @ApiProperty({ type: [AdminUserRecentActivityDto] })
   recentActivities!: AdminUserRecentActivityDto[];
