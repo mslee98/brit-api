@@ -82,7 +82,7 @@ export class UserEntity {
   })
   phoneE164!: string;
 
-  /** 가입·이용 상태. 기본 PENDING. 로그인은 ACTIVE만 허용. */
+  /** 가입·이용 상태. 기본 PENDING. 로그인은 ACTIVE·PENDING·REJECTED 허용, 거래는 ACTIVE만. */
   @Column({
     type: 'enum',
     enum: UserStatus,

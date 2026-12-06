@@ -127,9 +127,10 @@ export type RegisterResponse = {
  * 인증·가입 유스케이스.
  *
  * 가입 정책 (ERD v3):
- * 1) POST /auth/signup → 정보 제출, PENDING 사용자·계좌·지갑 생성 (토큰 미발급)
+ * 1) POST /auth/register → 정보 제출, PENDING 사용자·계좌·지갑 생성 (토큰 미발급)
  * 2) 관리자가 신원·전화·계좌를 수동 확인 후 ACTIVE
- * 3) POST /auth/login → ACTIVE만 허용, 세션+JWT 발급
+ * 3) POST /auth/login → ACTIVE·PENDING·REJECTED 허용(SUSPENDED·WITHDRAWN 차단), 세션+JWT 발급.
+ *    PENDING·REJECTED는 nextAction으로 승인 대기·재제출 화면에 가고 거래는 canTrade로 막힌다.
  *
  * 외부 본인인증·계좌 인증 API는 가입 경로에 두지 않는다.
  * 관련: UserService, users/utils/rrn.util, account-crypto.util

@@ -85,7 +85,7 @@ PIN 분실 재설정은 결과 userId가 **로그인 세션 userId와 같아야*
 
 ## 주의
 
-1. **로그인 허용 상태**는 `ACTIVE | PENDING | REJECTED`다. `user-status.enum.ts` 주석의 “PENDING 로그인 불가”와 **코드가 다르다**. 구현(`assertLoginAllowed`)을 따른다.
+1. **로그인 허용 상태**는 `ACTIVE | PENDING | REJECTED`다(`assertLoginAllowed`). `SUSPENDED`·`WITHDRAWN`만 403으로 막는다. enum·entity 주석과 front `auth.md`도 이 기준으로 맞췄다(2026-12-06).
 2. PENDING/REJECTED는 로그인되지만 `permissions.canTrade === false`. 주문 API는 별도로 `assertP2pEligibleInTransaction` (ACTIVE + 관리자 역할 없음 + ACTIVE 계좌 1개 이상).
    `/auth/me`의 `canTrade`도 같은 기준이다. 계좌 변경 심사·거절 중에는 기존 ACTIVE 계좌가 남아 있으므로 `canTrade === true`, `bankAccount.status === ACTIVE`, `nextAction === NONE`이다.
 3. 정지/탈퇴 시 `UserService`가 ACTIVE 세션을 일괄 revoke한다. 이미 발급된 JWT는 Guard의 세션 재검증에서 막힌다.
