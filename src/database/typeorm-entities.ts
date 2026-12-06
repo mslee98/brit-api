@@ -19,6 +19,8 @@ import { MatchingPolicyEntity } from '../modules/orders/infrastructure/entities/
 import { OrderNumberSequenceEntity } from '../modules/orders/infrastructure/entities/order-number-sequence.entity';
 import { SellOrderCoinLotEntity } from '../modules/orders/infrastructure/entities/sell-order-coin-lot.entity';
 import { SellOrderEntity } from '../modules/orders/infrastructure/entities/sell-order.entity';
+import { SupportConversationEntity } from '../modules/support/infrastructure/entities/support-conversation.entity';
+import { SupportMessageEntity } from '../modules/support/infrastructure/entities/support-message.entity';
 import { TradeCoinLotEntity } from '../modules/trades/infrastructure/entities/trade-coin-lot.entity';
 import { TradeDisputeActionEntity } from '../modules/trades/infrastructure/entities/trade-dispute-action.entity';
 import { TradeDisputeEntity } from '../modules/trades/infrastructure/entities/trade-dispute.entity';
@@ -86,6 +88,8 @@ export const TYPEORM_ENTITIES = [
   TradeEventEntity,
   TradeDisputeEntity,
   TradeDisputeActionEntity,
+  SupportConversationEntity,
+  SupportMessageEntity,
   MatchingAttemptEntity,
   TradeRequestEntity,
   PartnerEntity,
