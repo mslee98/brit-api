@@ -1,6 +1,6 @@
-# PostgreSQL Integration (TQ-1)
+# PostgreSQL Integration (TQ-1 · TQ-2)
 
-개발 DB(`brit` / compose `5432`)와 **격리된** Postgres에서 migration만으로 스키마를 올리고, 지갑 Row Lock·Hold 롤백·UNIQUE·Intent 복구를 mock 없이 검증한다.
+개발 DB(`brit` / compose `5432`)와 **격리된** Postgres에서 migration만으로 스키마를 올리고, 지갑 Row Lock·Hold 롤백·UNIQUE·Intent 복구·settle 복구를 mock 없이 검증한다.
 
 ## 기동
 
@@ -32,5 +32,7 @@ npm run test:int
 | T1-d | 한도 부족 reserve 무변경 |
 | T1-f | Intent authorize/hold 중복 1회 |
 | T1-g | Hold 실패 → Intent `FAILED` |
+| T2-a | REDEEM settle 중 `coin_ledger` INSERT Trigger → 예약 유지 · 재시도 COMPLETED |
+| T2-b | CHARGE settle 중 동일 Trigger → MS locked 유지 · 재시도 COMPLETED |
 
-Worker/Cron은 Int 모듈에 등록하지 않는다.
+Worker/Cron은 Int 모듈에 등록하지 않는다. Settlement·실 `CoinService`는 TQ-2부터 등록.
