@@ -32,6 +32,7 @@ function createOrderStore(): OrderStore {
     minSplitRatioBps: 2000,
     buyerPaymentTimeoutSeconds: 300,
     sellerConfirmationTimeoutSeconds: 180,
+    tradeRequestTimeoutSeconds: 180,
     maxRematchCount: 3,
     nearMatchMaxRatioBps: 1000,
     isActive: true,

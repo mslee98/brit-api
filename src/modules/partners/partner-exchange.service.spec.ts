@@ -125,6 +125,7 @@ describe('PartnerExchangeService flow', () => {
   function makeRepo<T extends { id?: string }>(
     store: Map<string, T> | T[],
   ): Partial<Repository<T>> {
+    // 테스트용 인메모리 mock: TypeORM 오버로드를 다 맞추지 않으므로 한 번에 캐스팅한다.
     return {
       create: (data: Partial<T>) => ({ ...data }) as T,
       save: async (entity: T | T[]) => {
@@ -154,7 +155,7 @@ describe('PartnerExchangeService flow', () => {
           values.find((row) =>
             matchers.some((clause) =>
               Object.entries(clause).every(
-                ([k, v]) => (row as Record<string, unknown>)[k] === v,
+                ([k, v]) => (row as unknown as Record<string, unknown>)[k] === v,
               ),
             ),
           ) ?? null
@@ -173,12 +174,12 @@ describe('PartnerExchangeService flow', () => {
         return values.filter((row) =>
           matchers.some((clause) =>
             Object.entries(clause).every(
-              ([k, v]) => (row as Record<string, unknown>)[k] === v,
+              ([k, v]) => (row as unknown as Record<string, unknown>)[k] === v,
             ),
           ),
         );
       },
-    };
+    } as unknown as Partial<Repository<T>>;
   }
 
   beforeEach(async () => {
@@ -251,7 +252,7 @@ describe('PartnerExchangeService flow', () => {
         return (
           exchangeJobs.find((row) =>
             Object.entries(where).every(
-              ([k, v]) => (row as Record<string, unknown>)[k] === v,
+              ([k, v]) => (row as unknown as Record<string, unknown>)[k] === v,
             ),
           ) ?? null
         );
@@ -357,7 +358,7 @@ describe('PartnerExchangeService flow', () => {
               return (
                 Array.from(assets.values()).find((row) =>
                   Object.entries(where).every(
-                    ([k, v]) => (row as Record<string, unknown>)[k] === v,
+                    ([k, v]) => (row as unknown as Record<string, unknown>)[k] === v,
                   ),
                 ) ?? null
               );

@@ -54,7 +54,8 @@ function makeRepo<T extends { id?: string }>(
   store: Store,
   kind: keyof Store,
 ): Partial<Repository<T>> {
-  return {
+  // 테스트용 인메모리 mock: TypeORM 오버로드 시그니처를 다 맞추지 않으므로 한 번에 캐스팅한다.
+  const repo = {
     create: (data: Partial<T>) => ({ ...data }) as T,
     save: async (entity: T | T[]) => {
       const items = Array.isArray(entity) ? entity : [entity];
@@ -118,12 +119,12 @@ function makeRepo<T extends { id?: string }>(
       if (kind === 'wallets') {
         const userId = where.userId as string;
         const wallet = store.wallets.get(userId);
-        return wallet ? ({ ...wallet } as T) : null;
+        return wallet ? ({ ...wallet } as unknown as T) : null;
       }
       if (kind === 'purchases') {
         const id = where.id as string;
         const purchase = store.purchases.get(id);
-        return purchase ? ({ ...purchase } as T) : null;
+        return purchase ? ({ ...purchase } as unknown as T) : null;
       }
       if (kind === 'lots') {
         const id = where.id as string;
@@ -135,7 +136,7 @@ function makeRepo<T extends { id?: string }>(
         if (userId && lot.userId !== userId) {
           return null;
         }
-        return { ...lot } as T;
+        return { ...lot } as unknown as T;
       }
       if (kind === 'adjustments') {
         const actorUserId = where.actorUserId as string;
@@ -143,7 +144,7 @@ function makeRepo<T extends { id?: string }>(
         const row = store.adjustments.get(
           adjustmentKey(actorUserId, idempotencyKey),
         );
-        return row ? ({ ...row } as T) : null;
+        return row ? ({ ...row } as unknown as T) : null;
       }
       return null;
     },
@@ -215,6 +216,7 @@ function makeRepo<T extends { id?: string }>(
       }),
     }),
   };
+  return repo as unknown as Partial<Repository<T>>;
 }
 
 function makeManager(store: Store): EntityManager {

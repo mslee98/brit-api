@@ -611,7 +611,9 @@ describe('P0-6 TradeService', () => {
     const dataSource = {
       transaction: async (fn: (em: EntityManager) => Promise<unknown>) =>
         fn(manager()),
-      getRepository: (entity: unknown) => manager().getRepository(entity),
+      getRepository: (
+        entity: Parameters<EntityManager['getRepository']>[0],
+      ) => manager().getRepository(entity),
     };
 
     const tradeRepo = {

@@ -12,7 +12,8 @@ jest.mock('web-push', () => ({
   sendNotification: jest.fn(),
 }));
 
-type DeliverWorker = NotificationOutboxWorker & {
+// private `deliver`를 직접 호출하기 위한 테스트용 뷰. 교차 타입은 private 충돌로 never가 되므로 별도 타입으로 둔다.
+type DeliverWorker = {
   deliver: (item: NotificationOutboxEntity) => Promise<void>;
 };
 
@@ -74,7 +75,7 @@ describe('NotificationOutboxWorker', () => {
     worker = new NotificationOutboxWorker(
       dataSource,
       pushSubscriptionService as unknown as PushSubscriptionService,
-    ) as DeliverWorker;
+    ) as unknown as DeliverWorker;
   });
 
   it('marks SKIPPED when recipient has no push subscriptions', async () => {
