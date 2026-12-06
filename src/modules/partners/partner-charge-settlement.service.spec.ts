@@ -376,6 +376,34 @@ describe('PartnerChargeSettlementService', () => {
       expect(coinService.creditSellable).not.toHaveBeenCalled();
     });
 
+    it('does not mark FAILED or release when consumeReserve throws (TQ-2)', async () => {
+      const { service, exchange, partnerCoinService, coinService } =
+        buildCommitHarness({});
+      partnerCoinService.consumeReserve.mockRejectedValue(
+        new Error('consume boom'),
+      );
+
+      await expect(service.commitRedeem(exchangeId)).rejects.toThrow(
+        'consume boom',
+      );
+      expect(exchange.status).toBe(PartnerExchangeStatus.PARTNER_PROCESSING);
+      expect(coinService.creditSellable).not.toHaveBeenCalled();
+      expect(partnerCoinService.releaseReserve).not.toHaveBeenCalled();
+    });
+
+    it('does not mark FAILED or release when creditSellable throws (TQ-2)', async () => {
+      const { service, exchange, partnerCoinService, coinService } =
+        buildCommitHarness({});
+      coinService.creditSellable.mockRejectedValue(new Error('credit boom'));
+
+      await expect(service.commitRedeem(exchangeId)).rejects.toThrow(
+        'credit boom',
+      );
+      expect(exchange.status).toBe(PartnerExchangeStatus.PARTNER_PROCESSING);
+      expect(partnerCoinService.consumeReserve).toHaveBeenCalled();
+      expect(partnerCoinService.releaseReserve).not.toHaveBeenCalled();
+    });
+
     it('records fee accrual with REDEEM exchangeType from snapshot', async () => {
       const { service, repos } = buildCommitHarness({});
 

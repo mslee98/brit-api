@@ -849,4 +849,95 @@ describe('PartnerPaymentIntentsService', () => {
       response: { code: 'PARTNER_OUTBOUND_MUTATION_PAUSED' },
     });
   });
+
+  it('Production + CHARGE 플래그 ON이면 create·authorize를 허용한다 (TQ-3)', async () => {
+    configEnv.PARTNER_PRODUCTION_CHARGE_ENABLED = 'true';
+    clients.set(clientId, {
+      id: clientId,
+      partnerId,
+      environment: PartnerClientEnvironment.PRODUCTION,
+    });
+
+    const created = await service.create(partnerId, clientId, {
+      exchangeType: PartnerExchangeType.CHARGE,
+      externalOrderId: 'charge-prod-enabled',
+      partnerUserKey: 'A-123',
+      amount: '10000',
+      returnOrigin: origin,
+    });
+    expect(created.status).toBe(PartnerPaymentIntentStatus.CREATED);
+
+    const result = await service.authorize(created.intentId, userId, {
+      pin: '123456',
+    });
+    expect(beginChargeLockMock).toHaveBeenCalled();
+    expect(result.status).toBe(PartnerPaymentIntentStatus.PAYMENT_PROCESSING);
+  });
+
+  it('Production + REDEEM 플래그 ON이면 create·authorize를 허용한다 (TQ-3)', async () => {
+    configEnv.PARTNER_PRODUCTION_REDEEM_ENABLED = 'true';
+    clients.set(clientId, {
+      id: clientId,
+      partnerId,
+      environment: PartnerClientEnvironment.PRODUCTION,
+    });
+
+    const created = await service.create(partnerId, clientId, {
+      exchangeType: PartnerExchangeType.REDEEM,
+      externalOrderId: 'redeem-prod-enabled',
+      partnerUserKey: 'A-123',
+      amount: '10000',
+      returnOrigin: origin,
+    });
+    expect(created.status).toBe(PartnerPaymentIntentStatus.CREATED);
+
+    const result = await service.authorize(created.intentId, userId, {
+      pin: '123456',
+    });
+    expect(beginRedeemHoldMock).toHaveBeenCalled();
+    expect(result.status).toBe(PartnerPaymentIntentStatus.PAYMENT_PROCESSING);
+  });
+
+  it('CHARGE만 ON이면 Production REDEEM은 여전히 거절한다 (TQ-3)', async () => {
+    configEnv.PARTNER_PRODUCTION_CHARGE_ENABLED = 'true';
+    clients.set(clientId, {
+      id: clientId,
+      partnerId,
+      environment: PartnerClientEnvironment.PRODUCTION,
+    });
+
+    await expect(
+      service.create(partnerId, clientId, {
+        exchangeType: PartnerExchangeType.REDEEM,
+        externalOrderId: 'redeem-cross-off',
+        partnerUserKey: 'A-123',
+        amount: '10000',
+        returnOrigin: origin,
+      }),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_REDEEM_NOT_ENABLED' },
+    });
+  });
+
+  it('플래그 ON이어도 긴급중단이면 Production create를 거절한다 (TQ-3)', async () => {
+    configEnv.PARTNER_PRODUCTION_CHARGE_ENABLED = 'true';
+    configEnv.PARTNER_OUTBOUND_MUTATION_PAUSED = 'true';
+    clients.set(clientId, {
+      id: clientId,
+      partnerId,
+      environment: PartnerClientEnvironment.PRODUCTION,
+    });
+
+    await expect(
+      service.create(partnerId, clientId, {
+        exchangeType: PartnerExchangeType.CHARGE,
+        externalOrderId: 'charge-prod-paused',
+        partnerUserKey: 'A-123',
+        amount: '10000',
+        returnOrigin: origin,
+      }),
+    ).rejects.toMatchObject({
+      response: { code: 'PARTNER_OUTBOUND_MUTATION_PAUSED' },
+    });
+  });
 });
