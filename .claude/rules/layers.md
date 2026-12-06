@@ -1,8 +1,10 @@
 ---
-description: NestJS DTO·Controller·Service·Repository 계층 책임과 네이밍 규칙
-globs: src/**/*.ts,test/**/*.ts
-alwaysApply: false
+paths:
+  - "src/**/*.ts"
+  - "test/**/*.ts"
 ---
+
+<!-- Cursor `brit-api/.cursor/rules/nestjs-layers.mdc`에서 이전(2026-12-06, 원본은 git 이력). 이 파일이 기준이다. -->
 
 # NestJS Layer Rules
 

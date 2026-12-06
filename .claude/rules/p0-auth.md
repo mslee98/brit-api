@@ -1,8 +1,12 @@
 ---
-description: P0-1/P0-2 Auth·가입심사. 로그인 허용 상태와 register 계약을 문서와 맞춘다.
-globs: src/modules/auth/**/*.ts,src/modules/users/**/*.ts,src/modules/banks/**/*.ts,src/modules/notifications/**/*.ts
-alwaysApply: false
+paths:
+  - "src/modules/auth/**/*.ts"
+  - "src/modules/users/**/*.ts"
+  - "src/modules/banks/**/*.ts"
+  - "src/modules/notifications/**/*.ts"
 ---
+
+<!-- Cursor `brit-api/.cursor/rules/p0-auth.mdc`에서 이전(2026-12-06, 원본은 git 이력). 이 파일이 기준이다. -->
 
 # Auth / 가입심사
 

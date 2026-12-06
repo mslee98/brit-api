@@ -1,8 +1,10 @@
 ---
-description: 네이밍·Import·디자인 패턴·테스트·성능·캐시·금지사항·품질 체크리스트
-globs: src/**/*.ts,test/**/*.ts
-alwaysApply: false
+paths:
+  - "src/**/*.ts"
+  - "test/**/*.ts"
 ---
+
+<!-- Cursor `brit-api/.cursor/rules/nestjs-quality.mdc`에서 이전(2026-12-06, 원본은 git 이력). 이 파일이 기준이다. -->
 
 # NestJS Quality & Conventions
 
@@ -15,7 +17,7 @@ alwaysApply: false
 
 ## Import
 
-모듈 내부: 상대 경로 가능. 모듈 간·공통: Path Alias (`@/...`).
+상대 경로를 쓴다. 현재 `tsconfig.json`에 Path Alias(`@/...`)가 없으므로 임의로 도입하지 않는다(도입은 별도 결정).
 `../../../../` 긴 상대 경로 금지. 순환 참조 시 `forwardRef` 전 모듈 책임 재검토.
 
 Auth↔User 상호 의존 피함. 공통 모듈에 도메인 서비스 넣어 순환을 숨기지 않음.

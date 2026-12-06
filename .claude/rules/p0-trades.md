@@ -1,8 +1,9 @@
 ---
-description: P0-6 Trade 진행. 확인 TX와 Coin 이전 TX를 분리하고 상태 전이를 지킨다.
-globs: src/modules/trades/**/*.ts
-alwaysApply: false
+paths:
+  - "src/modules/trades/**/*.ts"
 ---
+
+<!-- Cursor `brit-api/.cursor/rules/p0-trades.mdc`에서 이전(2026-12-06, 원본은 git 이력). 이 파일이 기준이다. -->
 
 # Trade
 
@@ -13,4 +14,5 @@ alwaysApply: false
 - confirm = TX A(`COIN_TRANSFERRING`) + TX B(원장 이전). TX B 실패 시 200 + Worker 재처리. confirm 200이 `COMPLETED`를 보장하지 않는다.
 - 같은 버튼 재클릭은 409가 아니라 `alreadyReported` / `alreadyConfirmed`.
 - 완료 거래를 API로 `CANCELLED`로 되돌리지 않는다. `DISPUTED` 진입·판결은 P0-7 (`deny-payment` / `disputes` / `resolve-dispute`). 큐·배정은 `/admin/disputes`. 채팅은 `/disputes/:id/messages`.
-- Matching과 같이 OrdersModule import 금지. 인박스 알림 없음.
+- Matching과 같이 OrdersModule import 금지.
+- 알림은 `docs/p0/p0-notifications.md`(사건 1 + 수신자 N, Push outbox)를 따른다.

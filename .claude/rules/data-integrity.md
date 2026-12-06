@@ -1,8 +1,9 @@
 ---
-description: 트랜잭션, 동시성, DB 제약, 삭제·감사 로그, 마이그레이션, 로깅·설정
-globs: src/**/*.ts
-alwaysApply: false
+paths:
+  - "src/**/*.ts"
 ---
+
+<!-- Cursor `brit-api/.cursor/rules/nestjs-data-integrity.mdc`에서 이전(2026-12-06, 원본은 git 이력). 이 파일이 기준이다. -->
 
 # NestJS Data Integrity Rules
 

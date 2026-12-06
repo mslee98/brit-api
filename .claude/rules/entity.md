@@ -1,8 +1,11 @@
 ---
-description: TypeORM Entity 설계 — Boolean/Enum, 공통 컬럼, FK, Nullable, 금액, 개인정보, UserEntity 기준
-globs: src/**/*.entity.ts,src/**/entities/**/*.ts
-alwaysApply: false
+paths:
+  - "src/**/*.entity.ts"
+  - "src/**/entities/**/*.ts"
+  - "src/database/migrations/**/*.ts"
 ---
+
+<!-- Cursor `brit-api/.cursor/rules/nestjs-entity.mdc`에서 이전(2026-12-06, 원본은 git 이력). 이 파일이 기준이다. -->
 
 # NestJS Entity Rules
 

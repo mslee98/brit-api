@@ -1,8 +1,10 @@
 ---
-description: 인증·인가, API 경로, 응답·페이지네이션·검색, 예외, Swagger 규칙
-globs: src/**/*.ts,test/**/*.ts
-alwaysApply: false
+paths:
+  - "src/**/*.ts"
+  - "test/**/*.ts"
 ---
+
+<!-- Cursor `brit-api/.cursor/rules/nestjs-api-auth.mdc`에서 이전(2026-12-06, 원본은 git 이력). 이 파일이 기준이다. -->
 
 # NestJS Auth & API Rules
 

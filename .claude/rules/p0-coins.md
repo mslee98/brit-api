@@ -1,8 +1,9 @@
 ---
-description: P0-3 Coins. Lot 불변식과 lock/consume 구분을 지킨다.
-globs: src/modules/coins/**/*.ts
-alwaysApply: false
+paths:
+  - "src/modules/coins/**/*.ts"
 ---
+
+<!-- Cursor `brit-api/.cursor/rules/p0-coins.mdc`에서 이전(2026-12-06, 원본은 git 이력). 이 파일이 기준이다. -->
 
 # Coins
 
