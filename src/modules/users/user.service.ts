@@ -2294,6 +2294,7 @@ export class UserService {
   ): AdminUserDetailDto {
     return {
       ...this.toAdminListItem(user, profile, extras),
+      residentRegistrationNumber: profile.residentRegistrationNumber,
       residentRegistrationNumberMasked: maskResidentRegistrationNumber(
         profile.residentRegistrationNumber,
       ),
@@ -2345,6 +2346,7 @@ export class UserService {
   ): UserApprovalDetailDto {
     return {
       ...this.toListItem(user, profile, bankAccount),
+      residentRegistrationNumber: profile.residentRegistrationNumber,
       residentRegistrationNumberMasked: maskResidentRegistrationNumber(
         profile.residentRegistrationNumber,
       ),

@@ -47,7 +47,7 @@ register (PENDING, 토큰 없음)
 | Method | Path | 설명 |
 |---|---|---|
 | GET | `/admin/registration-reviews` | 심사 목록 |
-| GET | `/admin/registration-reviews/:userId` | 상세 (주민번호는 마스킹, 계좌는 `accountNumber` 전체 + `accountNumberMasked`) |
+| GET | `/admin/registration-reviews/:userId` | 상세 (주민번호 `residentRegistrationNumber` 전체 + `residentRegistrationNumberMasked`, 계좌 `accountNumber` 전체 + `accountNumberMasked`) |
 | POST | `/admin/registration-reviews/:userId/approve` | 체크리스트 필수 |
 | POST | `/admin/registration-reviews/:userId/reject` | reason 필수 |
 | GET/POST | `/admin/users`, `.../suspend\|unsuspend\|withdraw` | 운영 |
@@ -59,7 +59,7 @@ register (PENDING, 토큰 없음)
 
 - **한 TX**: user + profile + USER role + consents + bank account + empty wallet + 관리자 알림 사건.
 - 계좌번호: 암호문 저장. **사용자·업체용 응답은 마스킹**, **관리자 API**(`/admin/registration-reviews`, `/admin/users/bank-account-reviews`, `/admin/users/:userId/ops-snapshot`)는 복호화한 `accountNumber`를 `accountNumberMasked`와 함께 준다 — 운영자가 입금·예금주를 직접 대조하기 위해 모든 관리자에게 공개 (2026-12-08 결정, `canViewFullIdentity`로 제한하지 않음). Trade 스냅샷(P0-5)만 거래용 평문을 별도 컬럼에 둔다.
-- 주민번호: ERD 정책상 프로필에 평문. **API/로그/감사에 전문 금지**.
+- 주민번호: ERD 정책상 프로필에 평문. **사용자·업체용 응답·로그·감사에는 전문 금지**. 예외로 **관리자 상세 API**(`GET /admin/registration-reviews/:userId`, `GET /admin/users/:userId`)는 `residentRegistrationNumber`(전문)를 `residentRegistrationNumberMasked`와 함께 준다 — 운영자가 신원을 직접 대조하기 위해 모든 관리자에게 공개 (2026-12-08 결정, `canViewFullIdentity`로 제한하지 않음). 이 값을 로그·감사 메타데이터·알림 본문에 넣지 않는다.
 - 승인 시 `users.ACTIVE` + 해당 계좌 `ACTIVE` + `user_approval_reviews` / `user_bank_account_reviews` 불변 이력.
 - 승인 체크리스트: 신원·전화·계좌·예금주 확인이 모두 true여야 한다.
 - 알림: `createEventWithRecipientsInTransaction`. 가입 요청은 ACTIVE 관리자에게. 신청자 APPROVED/REJECTED 행은 저장하지만 미로그인 상태에서는 인앱 조회 대상이 아니다.

@@ -47,6 +47,12 @@ export class AdminUserListItemDto {
 }
 
 export class AdminUserDetailDto extends AdminUserListItemDto {
+  @ApiProperty({
+    description:
+      '전체 주민등록번호 (`000000-0000000`) — 관리자 API 전용, 모든 관리자에게 공개 (2026-12-08 결정)',
+  })
+  residentRegistrationNumber!: string;
+
   @ApiProperty({ description: '마스킹된 주민등록번호' })
   residentRegistrationNumberMasked!: string;
 
