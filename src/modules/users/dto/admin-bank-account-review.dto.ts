@@ -28,6 +28,10 @@ export class AdminBankAccountSummaryDto {
   @ApiPropertyOptional({ nullable: true })
   bankName!: string | null;
 
+  /** 전체 계좌번호 — 관리자 API 전용 (운영 확인용, 2026-12-08 결정) */
+  @ApiProperty()
+  accountNumber!: string;
+
   @ApiProperty()
   accountNumberMasked!: string;
 
@@ -65,6 +69,10 @@ export class AdminBankAccountReviewListItemDto {
 
   @ApiPropertyOptional({ nullable: true })
   bankName!: string | null;
+
+  /** 전체 계좌번호 — 관리자 API 전용 (운영 확인용, 2026-12-08 결정) */
+  @ApiProperty()
+  accountNumber!: string;
 
   @ApiProperty()
   accountNumberMasked!: string;

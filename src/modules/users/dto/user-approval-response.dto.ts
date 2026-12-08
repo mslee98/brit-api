@@ -12,6 +12,10 @@ export class UserApprovalBankAccountDto {
   @ApiProperty()
   bankCode!: string;
 
+  /** 전체 계좌번호 — 관리자 API 전용 (운영 확인용, 2026-12-08 결정) */
+  @ApiProperty()
+  accountNumber!: string;
+
   @ApiProperty()
   accountNumberMasked!: string;
 

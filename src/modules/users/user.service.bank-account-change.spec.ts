@@ -4,6 +4,7 @@ import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 
+import { encryptAccountNumber } from '../../common/utils/account-crypto.util';
 import { AuditLogService } from '../admins/audit-log.service';
 import { AuthService } from '../auth/auth.service';
 import { AuthDomainException } from '../auth/exceptions/auth.exceptions';
@@ -294,10 +295,12 @@ describe('UserService bank account change', () => {
 
   describe('listAdminBankAccountReviews', () => {
     it('replaces 있는 PENDING만 목록에 넣고 ACTIVE 요약을 붙인다', async () => {
+      const testKey = '0123456789abcdef0123456789abcdef';
       const pendingRow = {
         id: pendingId,
         userId,
         bankCode: '090',
+        accountNumberEncrypted: encryptAccountNumber('3333019012', testKey),
         accountNumberMasked: '****9012',
         holderName: '김브릿',
         replacesBankAccountId: activeId,
@@ -312,6 +315,7 @@ describe('UserService bank account change', () => {
         id: activeId,
         userId,
         bankCode: '004',
+        accountNumberEncrypted: encryptAccountNumber('12345671111', testKey),
         accountNumberMasked: '****1111',
         holderName: '김브릿',
         status: UserBankAccountStatus.ACTIVE,
@@ -347,10 +351,14 @@ describe('UserService bank account change', () => {
         userId,
         bankAccountId: pendingId,
         bankName: '카카오뱅크',
+        // 관리자 응답은 전체 계좌번호를 함께 준다
+        accountNumber: '3333019012',
+        accountNumberMasked: '****9012',
         replacesBankAccountId: activeId,
         activeBankAccount: expect.objectContaining({
           id: activeId,
           bankName: '국민',
+          accountNumber: '12345671111',
         }),
       });
     });

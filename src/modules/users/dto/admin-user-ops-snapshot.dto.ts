@@ -83,6 +83,10 @@ export class AdminUserOpsSnapshotDto {
   @ApiPropertyOptional({ nullable: true })
   bankName!: string | null;
 
+  /** ACTIVE 계좌의 전체 번호 — 관리자 API 전용 */
+  @ApiPropertyOptional({ nullable: true })
+  accountNumber!: string | null;
+
   @ApiPropertyOptional({ nullable: true })
   accountNumberMasked!: string | null;
 

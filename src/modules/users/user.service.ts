@@ -1441,6 +1441,7 @@ export class UserService {
           bankAccountId: row.id,
           bankCode: row.bankCode,
           bankName: row.bank?.name ?? null,
+          accountNumber: this.decryptBankAccountNumber(row),
           accountNumberMasked: row.accountNumberMasked,
           holderName: row.holderName,
           replacesBankAccountId: row.replacesBankAccountId,
@@ -1598,6 +1599,7 @@ export class UserService {
       activeSessions,
       needsPinUnlock: false,
       bankName: activeSummary?.bankName ?? null,
+      accountNumber: activeSummary?.accountNumber ?? null,
       accountNumberMasked: activeSummary?.accountNumberMasked ?? null,
       activeBankAccount: activeSummary,
       pendingBankAccount: pendingSummary,
@@ -1687,6 +1689,17 @@ export class UserService {
       .getOne();
   }
 
+  /**
+   * 관리자 API 응답용 전체 계좌번호. 운영자가 입금·예금주를 직접 대조할 수 있게
+   * 모든 관리자에게 보여준다(2026-12-08 결정). 사용자·업체용 응답에는 쓰지 않는다.
+   */
+  private decryptBankAccountNumber(account: UserBankAccountEntity): string {
+    return decryptAccountNumber(
+      account.accountNumberEncrypted,
+      this.configService.getOrThrow<string>('ACCOUNT_ENCRYPTION_KEY'),
+    );
+  }
+
   private toBankAccountSummary(
     account: UserBankAccountEntity,
     bankName: string | null,
@@ -1695,6 +1708,7 @@ export class UserService {
       id: account.id,
       bankCode: account.bankCode,
       bankName,
+      accountNumber: this.decryptBankAccountNumber(account),
       accountNumberMasked: account.accountNumberMasked,
       status: account.status,
       holderName: account.holderName,
@@ -2315,6 +2329,7 @@ export class UserService {
         ? {
             id: bankAccount.id,
             bankCode: bankAccount.bankCode,
+            accountNumber: this.decryptBankAccountNumber(bankAccount),
             accountNumberMasked: bankAccount.accountNumberMasked,
             holderName: bankAccount.holderName,
             status: bankAccount.status,
