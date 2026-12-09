@@ -7,6 +7,10 @@
 export type ExchangeTarget = 'CHARGE' | 'REDEEM';
 export const EXCHANGE_TARGETS: readonly ExchangeTarget[] = ['CHARGE', 'REDEEM'];
 
+export function isExchangeTarget(value: string): value is ExchangeTarget {
+  return (EXCHANGE_TARGETS as readonly string[]).includes(value);
+}
+
 export type PolicySnapshot = {
   id: string;
   partnerId: string;

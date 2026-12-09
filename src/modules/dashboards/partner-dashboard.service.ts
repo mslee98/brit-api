@@ -22,7 +22,6 @@ import {
 } from './dto/partner-dashboard-limited-policies-response.dto';
 import {
   PartnerDashboardRankingResponseDto,
-  PartnerRankingFiguresDto,
   PartnerRankingItemDto,
 } from './dto/partner-dashboard-ranking-response.dto';
 import {
@@ -50,18 +49,28 @@ import {
   applicablePolicyAt,
   contractPolicyAt,
   evaluatePartnerPolicies,
+  isExchangeTarget,
   isLimitedPolicy,
   targetsOf,
   type ExchangeTarget,
   type PolicySnapshot,
 } from './utils/fee-policy-timeline.util';
+import { groupBy } from './utils/group-by.util';
+import {
+  addRankingAccumulator,
+  compareBigintDesc,
+  compareRanking,
+  creditUsageBps,
+  emptyRankingAccumulator,
+  ratioBps,
+  toRankingFigures,
+  type RankingAccumulator,
+} from './utils/partner-ranking.util';
 import {
   summarizePromotionDiscount,
   type LimitedAccrualRow,
 } from './utils/promotion-discount.util';
 
-const EXCHANGE_TYPES = ['CHARGE', 'REDEEM'] as const;
-const BPS_SCALE = 10000n;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const LEVEL_RANK: Record<DashboardCheckLevel, number> = {
@@ -93,14 +102,13 @@ const INTEGRITY_ORDER = Object.values(PartnerIntegrityCheckId).sort(
 type PolicyRow = PolicySnapshot & { settlementCycle: FeeSettlementCycle };
 
 type IntegrityRow = { partner_id: string; count: number; ref_ids: string[] };
-type ExchangeType = (typeof EXCHANGE_TYPES)[number];
 
 /** 한 구간의 기간 값 (이번·직전 두 번 계산해 {value, previous}로 묶는다) */
 type SummaryWindowValues = {
   accrued: bigint;
   accruedCount: number;
   grossAmount: bigint;
-  feeByType: Record<ExchangeType, bigint>;
+  feeByType: Record<ExchangeTarget, bigint>;
   percentagePart: bigint;
   fixedPart: bigint;
   voided: bigint;
@@ -112,9 +120,9 @@ type SummaryWindowValues = {
   promotionDiscount: bigint;
   promotionUnknownCount: number;
   promotionUnknownGross: bigint;
-  completedCount: Record<ExchangeType, number>;
-  completedAmount: Record<ExchangeType, bigint>;
-  failedCount: Record<ExchangeType, number>;
+  completedCount: Record<ExchangeTarget, number>;
+  completedAmount: Record<ExchangeTarget, bigint>;
+  failedCount: Record<ExchangeTarget, number>;
   durationMedianSeconds: number | null;
   activeUsers: number;
   newLinks: number;
@@ -198,7 +206,7 @@ export class PartnerDashboardService {
         ? null
         : (v.accrued / BigInt(v.accruedCount)).toString();
 
-    const exchangeType = (type: ExchangeType) => ({
+    const exchangeType = (type: ExchangeTarget) => ({
       completedCount: count((v) => v.completedCount[type]),
       completedAmount: amount((v) => v.completedAmount[type]),
       failedCount: count((v) => v.failedCount[type]),
@@ -312,7 +320,7 @@ export class PartnerDashboardService {
       values.accrued += fee;
       values.accruedCount += Number(row.count);
       values.grossAmount += BigInt(row.gross);
-      if (isExchangeType(row.exchange_type)) {
+      if (isExchangeTarget(row.exchange_type)) {
         values.feeByType[row.exchange_type] += fee;
       }
       values.percentagePart += BigInt(row.percentage_part);
@@ -333,7 +341,7 @@ export class PartnerDashboardService {
     values.promotionUnknownGross = discount.unknownGrossAmount;
 
     for (const row of exchangeRows) {
-      if (!isExchangeType(row.exchange_type)) {
+      if (!isExchangeTarget(row.exchange_type)) {
         continue;
       }
       values.completedCount[row.exchange_type] += Number(row.completed_count);
@@ -493,14 +501,14 @@ export class PartnerDashboardService {
   /** 지금 결과 확인 대기 (기간 무관) */
   private async loadReconciliationRequired(
     partnerId: string | null,
-  ): Promise<Record<ExchangeType, { count: number; amount: string }>> {
+  ): Promise<Record<ExchangeTarget, { count: number; amount: string }>> {
     const rows = await this.queryReconciliationRequired(partnerId);
     const totals = {
       CHARGE: { count: 0, amount: 0n },
       REDEEM: { count: 0, amount: 0n },
     };
     for (const row of rows) {
-      if (isExchangeType(row.exchange_type)) {
+      if (isExchangeTarget(row.exchange_type)) {
         totals[row.exchange_type].count += Number(row.count);
         totals[row.exchange_type].amount += BigInt(row.amount);
       }
@@ -777,7 +785,7 @@ export class PartnerDashboardService {
       ).discount;
     }
     for (const row of exchangeRows) {
-      if (!isExchangeType(row.exchange_type)) {
+      if (!isExchangeTarget(row.exchange_type)) {
         continue;
       }
       const target = figuresOf(row.partner_id);
@@ -974,13 +982,13 @@ export class PartnerDashboardService {
     );
     for (const row of feeRows) {
       const bucket = buckets.get(row.bucket);
-      if (bucket && isExchangeType(row.exchange_type)) {
+      if (bucket && isExchangeTarget(row.exchange_type)) {
         bucket.fee[row.exchange_type] += BigInt(row.fee);
       }
     }
     for (const row of exchangeRows) {
       const bucket = buckets.get(row.bucket);
-      if (bucket && isExchangeType(row.exchange_type)) {
+      if (bucket && isExchangeTarget(row.exchange_type)) {
         bucket.gross[row.exchange_type] += BigInt(row.amount);
         bucket.count[row.exchange_type] += Number(row.count);
       }
@@ -1223,147 +1231,6 @@ export class PartnerDashboardService {
   }
 }
 
-type RankingAccumulator = {
-  fee: bigint;
-  feeGross: bigint;
-  promotionDiscount: bigint;
-  completedCount: Record<ExchangeType, number>;
-  completedAmount: Record<ExchangeType, bigint>;
-  failedCount: number;
-  reconciliationCount: number;
-  reconciliationAmount: bigint;
-};
-
-function emptyRankingAccumulator(): RankingAccumulator {
-  return {
-    fee: 0n,
-    feeGross: 0n,
-    promotionDiscount: 0n,
-    completedCount: { CHARGE: 0, REDEEM: 0 },
-    completedAmount: { CHARGE: 0n, REDEEM: 0n },
-    failedCount: 0,
-    reconciliationCount: 0,
-    reconciliationAmount: 0n,
-  };
-}
-
-function addRankingAccumulator(
-  total: RankingAccumulator,
-  value: RankingAccumulator,
-): void {
-  total.fee += value.fee;
-  total.feeGross += value.feeGross;
-  total.promotionDiscount += value.promotionDiscount;
-  for (const type of EXCHANGE_TYPES) {
-    total.completedCount[type] += value.completedCount[type];
-    total.completedAmount[type] += value.completedAmount[type];
-  }
-  total.failedCount += value.failedCount;
-  total.reconciliationCount += value.reconciliationCount;
-  total.reconciliationAmount += value.reconciliationAmount;
-}
-
-function toRankingFigures(value: RankingAccumulator): PartnerRankingFiguresDto {
-  const completed = value.completedCount.CHARGE + value.completedCount.REDEEM;
-  return {
-    charge: {
-      count: value.completedCount.CHARGE,
-      amount: value.completedAmount.CHARGE.toString(),
-    },
-    redeem: {
-      count: value.completedCount.REDEEM,
-      amount: value.completedAmount.REDEEM.toString(),
-    },
-    fee: value.fee.toString(),
-    effectiveRateBps: ratioBps(value.fee, value.feeGross),
-    promotionDiscount: value.promotionDiscount.toString(),
-    failedCount: value.failedCount,
-    completionRateBps: ratioBps(
-      BigInt(completed),
-      BigInt(completed + value.failedCount),
-    ),
-    reconciliationRequired: {
-      count: value.reconciliationCount,
-      amount: value.reconciliationAmount.toString(),
-    },
-  };
-}
-
-/** 분자/분모 bps, 분모 0이면 null */
-function ratioBps(numerator: bigint, denominator: bigint): number | null {
-  return denominator === 0n
-    ? null
-    : Number((numerator * BPS_SCALE) / denominator);
-}
-
-/** 음수 잔액 / 마이너스 한도. 한도 0이면 null, 잔액이 0 이상이면 0 */
-function creditUsageBps(available: bigint, creditLimit: bigint): number | null {
-  if (creditLimit === 0n) {
-    return null;
-  }
-  return available >= 0n ? 0 : ratioBps(-available, creditLimit);
-}
-
-function compareBigintDesc(a: string, b: string): number {
-  const left = BigInt(a);
-  const right = BigInt(b);
-  return left === right ? 0 : left > right ? -1 : 1;
-}
-
-/** null은 늘 뒤로 */
-function compareNullableNumberDesc(a: number | null, b: number | null): number {
-  if (a === b) {
-    return 0;
-  }
-  if (a === null) {
-    return 1;
-  }
-  if (b === null) {
-    return -1;
-  }
-  return b - a;
-}
-
-function compareRanking(
-  sort: PartnerRankingSort,
-  a: PartnerRankingItemDto,
-  b: PartnerRankingItemDto,
-): number {
-  switch (sort) {
-    case PartnerRankingSort.GROSS:
-      return compareBigintDesc(
-        (BigInt(a.charge.amount) + BigInt(a.redeem.amount)).toString(),
-        (BigInt(b.charge.amount) + BigInt(b.redeem.amount)).toString(),
-      );
-    case PartnerRankingSort.FAILURE_RATE:
-      return compareNullableNumberDesc(failureRateBps(a), failureRateBps(b));
-    case PartnerRankingSort.DISCOUNT:
-      return compareBigintDesc(a.promotionDiscount, b.promotionDiscount);
-    case PartnerRankingSort.FEE:
-      return compareBigintDesc(a.fee, b.fee);
-  }
-}
-
-function failureRateBps(item: PartnerRankingItemDto): number | null {
-  return item.completionRateBps === null
-    ? null
-    : Number(BPS_SCALE) - item.completionRateBps;
-}
-
-function groupBy<T>(rows: T[], keyOf: (row: T) => string): Map<string, T[]> {
-  const groups = new Map<string, T[]>();
-  for (const row of rows) {
-    const key = keyOf(row);
-    const group = groups.get(key);
-    if (group) {
-      group.push(row);
-    } else {
-      groups.set(key, [row]);
-    }
-  }
-  return groups;
-}
-
 /** 지금 적용 요율 + 계약·끝난 뒤 요율 (P6 한 칸, P4 `rates`) */
 function currentRate(
   partnerPolicies: PolicySnapshot[],
@@ -1387,10 +1254,6 @@ function currentRate(
     contractRateBps: contract?.feeRateBps ?? null,
     afterRateBps: after?.feeRateBps ?? null,
   };
-}
-
-function isExchangeType(value: string): value is ExchangeType {
-  return (EXCHANGE_TYPES as readonly string[]).includes(value);
 }
 
 function toLimitedAccrualRow(row: LimitedRow): LimitedAccrualRow {
