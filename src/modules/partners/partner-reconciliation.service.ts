@@ -73,7 +73,10 @@ export class PartnerReconciliationService {
 
   async listQueue(
     query: SearchReconciliationsDto,
-  ): Promise<{ items: ReconciliationQueueItemDto[]; meta: PaginationMeta }> {
+  ): Promise<{
+    items: ReconciliationQueueItemDto[];
+    pagination: PaginationMeta;
+  }> {
     const page = query.page ?? 1;
     const size = query.size ?? 20;
     const olderThanMinutes = query.olderThanMinutes ?? 30;
@@ -191,7 +194,7 @@ export class PartnerReconciliationService {
       };
     });
 
-    return { items, meta: buildPaginationMeta(page, size, totalItems) };
+    return { items, pagination: buildPaginationMeta(page, size, totalItems) };
   }
 
   async getMetrics(): Promise<ReconciliationMetricsDto> {
