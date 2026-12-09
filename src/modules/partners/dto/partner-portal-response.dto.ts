@@ -79,7 +79,16 @@ export class PartnerPortalDashboardResponseDto {
   @ApiProperty({ enum: PartnerStatus })
   partnerStatus!: PartnerStatus;
 
-  @ApiProperty({ description: '오늘(UTC 일자) 발생 수수료 합' })
+  @ApiProperty({ description: "'오늘' 기준 시간대", example: 'Asia/Seoul' })
+  timezone!: string;
+
+  @ApiProperty({
+    description: "'오늘' KST 날짜 (YYYY-MM-DD)",
+    example: '2026-12-09',
+  })
+  todayDate!: string;
+
+  @ApiProperty({ description: '오늘(KST 일자) 발생 수수료 합' })
   todayFeeAmount!: string;
 
   @ApiProperty({ description: '누적(ACCRUED+SETTLED) 수수료 합' })

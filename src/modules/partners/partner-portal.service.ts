@@ -28,6 +28,7 @@ import { PartnerFeePolicyEntity } from './infrastructure/entities/partner-fee-po
 import { PartnerEntity } from './infrastructure/entities/partner.entity';
 import { PartnerCoinService } from './partner-coin.service';
 import { PartnerFeePoliciesService } from './partner-fee-policies.service';
+import { KST_TIME_ZONE, kstDayRange } from '../../common/utils/kst-range.util';
 
 @Injectable()
 export class PartnerPortalService {
@@ -60,7 +61,7 @@ export class PartnerPortalService {
     partnerId: string,
   ): Promise<PartnerPortalDashboardResponseDto> {
     const partner = await this.requirePartner(partnerId);
-    const { start, end } = utcDayBounds(new Date());
+    const { start, end, fromDate } = kstDayRange(new Date());
 
     const [
       todayFeeRaw,
@@ -123,6 +124,8 @@ export class PartnerPortalService {
     dto.partnerCode = partner.code;
     dto.partnerName = partner.name;
     dto.partnerStatus = partner.status;
+    dto.timezone = KST_TIME_ZONE;
+    dto.todayDate = fromDate;
     dto.todayFeeAmount = todayFeeRaw;
     dto.cumulativeFeeAmount = cumulativeFeeRaw;
     dto.accruedFeeAmount = accruedFeeRaw;
@@ -308,13 +311,4 @@ export class PartnerPortalService {
       amount: raw?.amount ?? '0',
     };
   }
-}
-
-function utcDayBounds(now: Date): { start: Date; end: Date } {
-  const start = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
-  );
-  const end = new Date(start);
-  end.setUTCDate(end.getUTCDate() + 1);
-  return { start, end };
 }
