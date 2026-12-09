@@ -12,6 +12,7 @@ import { ActiveAdminGuard } from '../admins/guards/active-admin.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { UserRole } from '../users/domain/enums/user-role.enum';
 import { DashboardPeriodQueryDto } from './dto/dashboard-query.dto';
+import { MemberDashboardBreakdownsResponseDto } from './dto/member-dashboard-breakdowns-response.dto';
 import { MemberDashboardHealthResponseDto } from './dto/member-dashboard-health-response.dto';
 import { MemberDashboardLiveResponseDto } from './dto/member-dashboard-live-response.dto';
 import { MemberDashboardSummaryResponseDto } from './dto/member-dashboard-summary-response.dto';
@@ -57,5 +58,17 @@ export class AdminMemberDashboardController {
     @Query() query: DashboardPeriodQueryDto,
   ): Promise<MemberDashboardHealthResponseDto> {
     return this.memberDashboardService.getHealth(query);
+  }
+
+  @Get('breakdowns')
+  @ApiOperation({
+    summary:
+      '회원 대시보드 — 취소·분쟁·매칭 실패·거절 사유, 요청 결말, 거래 경로',
+  })
+  @ApiOkResponse({ type: MemberDashboardBreakdownsResponseDto })
+  getBreakdowns(
+    @Query() query: DashboardPeriodQueryDto,
+  ): Promise<MemberDashboardBreakdownsResponseDto> {
+    return this.memberDashboardService.getBreakdowns(query);
   }
 }

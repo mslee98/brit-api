@@ -8,6 +8,10 @@ import { DashboardSignalUnit } from './domain/enums/dashboard-signal-unit.enum';
 import { MemberHealthSignalId } from './domain/enums/member-health-signal-id.enum';
 import { DashboardPeriodQueryDto } from './dto/dashboard-query.dto';
 import {
+  DashboardBreakdownItemDto,
+  MemberDashboardBreakdownsResponseDto,
+} from './dto/member-dashboard-breakdowns-response.dto';
+import {
   MemberDashboardHealthResponseDto,
   MemberHealthSignalDto,
 } from './dto/member-dashboard-health-response.dto';
@@ -47,6 +51,29 @@ type MemberHealthRow = {
   created_to_reported: string | null;
   reported_to_confirmed: string | null;
   confirmed_to_completed: string | null;
+};
+
+/** M5 분류 이름 — SQL 한 번(UNION ALL)으로 받아 응답 필드로 나눈다 */
+type BreakdownDimension =
+  | 'tradeCancellationReasons'
+  | 'disputeReasons'
+  | 'disputeResolutions'
+  | 'matchFailureReasons'
+  | 'sellerRejectionReasons'
+  | 'tradeRequestOutcomes'
+  | 'tradeOrigins';
+
+type BreakdownRow = {
+  dimension: BreakdownDimension;
+  key: string;
+  count: number;
+  coin_amount: string | null;
+};
+
+type DisputeHandlingRow = {
+  resolve_median: string | null;
+  unassigned_median: string | null;
+  repeat_members: number;
 };
 
 /** 한 구간의 회원 대시보드 값. 금액은 ::text로 받은 문자열 */
@@ -496,6 +523,158 @@ export class MemberDashboardService {
       paymentReported: Number(row?.payment_reported ?? 0),
       completed: Number(row?.completed ?? 0),
     };
+  }
+
+  /** M5 — 사유·결말·경로별 (기간 내) + 분쟁 처리 시간 · 반복 분쟁 회원 */
+  async getBreakdowns(
+    query: DashboardPeriodQueryDto,
+    now = new Date(),
+  ): Promise<MemberDashboardBreakdownsResponseDto> {
+    const resolved = resolveDashboardRange(query.period, query.date, now);
+    const [breakdownRows, handling, previousHandling] = await Promise.all([
+      this.queryBreakdowns(resolved.current),
+      this.queryDisputeHandling(resolved.current),
+      resolved.previous
+        ? this.queryDisputeHandling(resolved.previous)
+        : Promise.resolve(null),
+    ]);
+
+    const lists: Record<BreakdownDimension, DashboardBreakdownItemDto[]> = {
+      tradeCancellationReasons: [],
+      disputeReasons: [],
+      disputeResolutions: [],
+      matchFailureReasons: [],
+      sellerRejectionReasons: [],
+      tradeRequestOutcomes: [],
+      tradeOrigins: [],
+    };
+    for (const row of breakdownRows) {
+      lists[row.dimension].push({
+        key: row.key,
+        count: Number(row.count),
+        ...(row.coin_amount === null ? {} : { coinAmount: row.coin_amount }),
+      });
+    }
+    for (const list of Object.values(lists)) {
+      list.sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
+    }
+
+    return {
+      ...resolved.response,
+      asOf: now.toISOString(),
+      ...lists,
+      disputeHandling: {
+        resolveMedianSeconds: {
+          value: toSeconds(handling.resolve_median),
+          previous: previousHandling
+            ? toSeconds(previousHandling.resolve_median)
+            : null,
+        },
+        unassignedMedianSeconds: {
+          value: toSeconds(handling.unassigned_median),
+          previous: previousHandling
+            ? toSeconds(previousHandling.unassigned_median)
+            : null,
+        },
+      },
+      repeatDisputeMembers: {
+        value: Number(handling.repeat_members),
+        previous: previousHandling
+          ? Number(previousHandling.repeat_members)
+          : null,
+      },
+    };
+  }
+
+  /** 분류마다 같은 열(dimension, key, count, coin_amount)로 UNION ALL — 한 번에 받는다 */
+  private queryBreakdowns(window: DashboardWindow): Promise<BreakdownRow[]> {
+    return this.dataSource.query<BreakdownRow[]>(
+      `
+      SELECT 'tradeCancellationReasons' AS dimension,
+        COALESCE(t.cancellation_reason, 'UNKNOWN') AS key,
+        COUNT(*)::int AS count, SUM(t.coin_amount)::text AS coin_amount
+      FROM trades t
+      WHERE t.status::text = 'CANCELLED'
+        AND t.cancelled_at >= $1 AND t.cancelled_at < $2
+      GROUP BY 2
+      UNION ALL
+      SELECT 'disputeReasons', COALESCE(d.reason_code, 'UNKNOWN'),
+        COUNT(*)::int, SUM(t.coin_amount)::text
+      FROM trade_disputes d
+      JOIN trades t ON t.id = d.trade_id
+      WHERE d.requested_at >= $1 AND d.requested_at < $2
+      GROUP BY 2
+      UNION ALL
+      SELECT 'disputeResolutions', COALESCE(d.resolution::text, 'UNKNOWN'),
+        COUNT(*)::int, SUM(t.coin_amount)::text
+      FROM trade_disputes d
+      JOIN trades t ON t.id = d.trade_id
+      WHERE d.status::text = 'RESOLVED'
+        AND d.resolved_at >= $1 AND d.resolved_at < $2
+      GROUP BY 2
+      UNION ALL
+      SELECT 'matchFailureReasons', COALESCE(m.reason_code, 'UNKNOWN'),
+        COUNT(*)::int, NULL
+      FROM matching_attempts m
+      WHERE m.result::text = 'NO_MATCH'
+        AND m.attempted_at >= $1 AND m.attempted_at < $2
+      GROUP BY 2
+      UNION ALL
+      SELECT 'sellerRejectionReasons', COALESCE(r.rejection_reason_code::text, 'UNKNOWN'),
+        COUNT(*)::int, NULL
+      FROM trade_requests r
+      WHERE r.status::text = 'REJECTED'
+        AND r.rejected_at >= $1 AND r.rejected_at < $2
+      GROUP BY 2
+      UNION ALL
+      SELECT 'tradeRequestOutcomes', r.status::text,
+        COUNT(*)::int, SUM(r.requested_coin_amount)::text
+      FROM trade_requests r
+      WHERE r.created_at >= $1 AND r.created_at < $2
+      GROUP BY 2
+      UNION ALL
+      SELECT 'tradeOrigins', COALESCE(r.origin::text, 'LEGACY'),
+        COUNT(*)::int, SUM(t.coin_amount)::text
+      FROM trades t
+      LEFT JOIN trade_requests r ON r.id = t.trade_request_id
+      WHERE t.status::text = 'COMPLETED'
+        AND t.completed_at >= $1 AND t.completed_at < $2
+      GROUP BY 2
+      `,
+      [window.start, window.end],
+    );
+  }
+
+  /** 분쟁 처리 시간 중앙값 · 기간 내 분쟁 2건 이상 회원 수 */
+  private async queryDisputeHandling(
+    window: DashboardWindow,
+  ): Promise<DisputeHandlingRow> {
+    const rows = await this.dataSource.query<DisputeHandlingRow[]>(
+      `
+      SELECT
+        (SELECT percentile_cont(0.5) WITHIN GROUP (
+          ORDER BY extract(epoch FROM d.resolved_at - d.requested_at))
+          FROM trade_disputes d
+          WHERE d.status::text = 'RESOLVED'
+            AND d.resolved_at >= $1 AND d.resolved_at < $2)::text AS resolve_median,
+        (SELECT percentile_cont(0.5) WITHIN GROUP (
+          ORDER BY extract(epoch FROM d.assigned_at - d.requested_at))
+          FROM trade_disputes d
+          WHERE d.assigned_at IS NOT NULL
+            AND d.requested_at >= $1 AND d.requested_at < $2)::text AS unassigned_median,
+        (SELECT COUNT(*) FROM (
+          SELECT v.user_id
+          FROM trade_disputes d
+          JOIN trades t ON t.id = d.trade_id
+          CROSS JOIN LATERAL (VALUES (t.buyer_user_id), (t.seller_user_id)) AS v(user_id)
+          WHERE d.requested_at >= $1 AND d.requested_at < $2
+          GROUP BY v.user_id
+          HAVING COUNT(DISTINCT d.id) >= 2
+        ) repeat)::int AS repeat_members
+      `,
+      [window.start, window.end],
+    );
+    return rows[0];
   }
 }
 

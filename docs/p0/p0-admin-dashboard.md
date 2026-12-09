@@ -1,6 +1,6 @@
 # P0 Admin — 대시보드 API (회원 · 업체)
 
-> **문서 상태:** 계약 v0.6 · 2026-12-09 · **구현 중** — ✅ `buy_orders.expired_at` · ✅ KST 경계 유틸 + P8 KST 전환 · ✅ 업체 대시보드 P1~P7 전부 · ✅ 회원 M1 · M2 · M4 · M3·M5·M6 예정 (§7)
+> **문서 상태:** 계약 v0.6 · 2026-12-09 · **구현 중** — ✅ `buy_orders.expired_at` · ✅ KST 경계 유틸 + P8 KST 전환 · ✅ 업체 대시보드 P1~P7 전부 · ✅ 회원 M1 · M2 · M4 · M5 · M3·M6 예정 (§7)
 > **범위:** 어드민 홈의 **회원 대시보드**(P2P 거래)와 **업체 대시보드**(CHARGE/REDEEM · 수수료 수익) 조회 API. 읽기만 한다 — 상태를 바꾸는 엔드포인트 없음.
 > **설계 원본:** `brit-admin/docs/admin-home-dashboard-design.md` v0.6 (데이터 정의 §1 · 결정 §4). 지표의 **뜻**은 그 문서, **경로·응답·계산 SQL 기준**은 이 문서가 SoT다.
 > **폴더(예정):** `src/modules/dashboards/` — 컨트롤러 2개(`admin-member-dashboard`, `admin-partner-dashboard`) + 서비스 2개. **타 모듈 Repository를 주입하지 않는다.** 여러 도메인을 가로지르는 읽기 집계라 `transactions/transaction-history.service.ts`와 같이 `@InjectDataSource()` + 읽기 전용 SQL만 쓴다. 순수 함수는 import해 재사용한다(`partners/utils/partner-fee-policy-select.util.ts` `selectApplicableFeePolicy`, `partners/utils/partner-fee.util.ts` `calculateTotalFee`).
@@ -210,7 +210,7 @@
 
 ### 3.5 M5 `breakdowns`
 
-모두 `[{ key, count, coinAmount? }]` 형태. 정렬은 건수 내림차순.
+목록은 모두 `[{ key, count, coinAmount? }]` 형태. 정렬은 건수 내림차순, 같으면 `key` 순. `key`는 원문(라벨은 프론트), 값이 없으면 `UNKNOWN`. `coinAmount`는 거래·요청 금액이 있는 분류(취소·분쟁 사유·분쟁 결말·요청 결말·거래 경로)에만 준다. 목록 7개는 SQL 한 번(`UNION ALL`)으로 받는다.
 
 | 필드 | 원본 |
 |---|---|
@@ -219,10 +219,10 @@
 | `disputeResolutions` | `trade_disputes.resolution` · `resolved_at ∈ 기간` |
 | `matchFailureReasons` | `matching_attempts.reason_code` where `result = NO_MATCH` · `attempted_at ∈ 기간` |
 | `sellerRejectionReasons` | `trade_requests.rejection_reason_code` where `REJECTED` · `rejected_at ∈ 기간` |
-| `tradeRequestOutcomes` | `trade_requests.status` (`ACCEPTED`·`REJECTED`·`EXPIRED`·`CANCELLED_BY_BUYER`) · `created_at ∈ 기간` |
+| `tradeRequestOutcomes` | 기간 내 생성된 요청의 **지금** `trade_requests.status` (`ACCEPTED`·`REJECTED`·`EXPIRED`·`CANCELLED_BY_BUYER`, 아직 결말이 없으면 `PENDING_SELLER`) · `created_at ∈ 기간` · 금액은 `requested_coin_amount` |
 | `tradeOrigins` | 완료 거래 ⨝ `trade_requests.origin` (`MATCHING`·`MARKET`). `trade_request_id` 없는 거래는 `LEGACY` |
-| `disputeHandling` | `{ resolveMedianSeconds, unassignedMedianSeconds }` — `resolved_at - requested_at`, `assigned_at - requested_at` 중앙값 |
-| `repeatDisputeMembers` | 기간 내 분쟁 2건 이상 관련된 회원 수 (구매자·판매자 모두 셈) |
+| `disputeHandling` | `{ resolveMedianSeconds, unassignedMedianSeconds }` 각각 `{ value, previous }` — `resolved_at - requested_at`(기간 내 해결 건), `assigned_at - requested_at`(기간 내 접수·배정된 건) 중앙값 |
+| `repeatDisputeMembers` | `{ value, previous }` — 기간 내 접수 분쟁 2건 이상에 걸린 회원 수 (구매자·판매자 모두 셈) |
 
 ### 3.6 M6 `top`
 
@@ -430,13 +430,14 @@ v2: p95 > 1초면 `daily_member_stats` · `daily_partner_stats`(KST 날짜 × �
 
 1. ✅ `kst-range` 유틸 + 테스트 → P8 KST 전환 (응답에 `timezone`·`todayDate` 추가, 업체 포털과 함께)
 2. 업체: ✅ P1 (`dashboards/partner-dashboard.service.ts`, 통합 테스트 `d1-partner-dashboard-summary`) → ✅ P5 · P6 (정책 타임라인 `utils/fee-policy-timeline.util.ts`, 통합 테스트 `d2-partner-dashboard-integrity-rates`) → ✅ P4 → ✅ P2 → ✅ P3 → ✅ P7 (통합 테스트 `d3-partner-dashboard-ranking-series`)
-3. 회원: ✅ M1 (`dashboards/member-dashboard.service.ts`, 통합 테스트 `d4-member-dashboard-summary`) → ✅ M2 (통합 테스트 `d5-member-dashboard-live`) → ✅ M4 (`d6-member-dashboard-health`, 판정 `utils/dashboard-signal.util.ts`) → M5 → M3 → M6
+3. 회원: ✅ M1 (`dashboards/member-dashboard.service.ts`, 통합 테스트 `d4-member-dashboard-summary`) → ✅ M2 (통합 테스트 `d5-member-dashboard-live`) → ✅ M4 (`d6-member-dashboard-health`, 판정 `utils/dashboard-signal.util.ts`) → ✅ M5 (`d7-member-dashboard-breakdowns`) → M3 → M6
 4. brit-admin: 설계 §3 화면 (업체 → 회원), mock 모드 동시 작성
 
 ## 8. 변경 이력
 
 | 날짜 | 내용 |
 |---|---|
+| 2026-12-09 | v0.6.1 — M5 구현. 요청 결말에 `PENDING_SELLER` 포함(생성 코호트의 지금 상태), 분쟁 처리 시간·반복 분쟁 회원을 `{ value, previous }`로, `coinAmount` 대상 명시 |
 | 2026-12-09 | v0.6 — M4 구현. 신호 모양을 `unit`·`value`·`threshold { warning, critical }`(각 `min`·`max`·`maxRatioToPreviousBps`)로 확정, 퍼널 `matched`에 거래 직행 포함, `stageMedians`를 `{ value, previous }`로, `matchAttempts` 추가 |
 | 2026-12-09 | v0.5.2 — M2 구현. 30분 기준을 `asOf`에 묶고 관련 id 상한을 P5와 같은 상수로 |
 | 2026-12-09 | v0.5.1 — M1 구현. 회원 대시보드는 활성 관리자 전원(리더 제한 없음, D-1). 비율 계산 `utils/ratio.util.ts` 공용화 |
