@@ -1,8 +1,18 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsEnum, IsOptional, IsUUID, Matches } from 'class-validator';
+import { Type } from 'class-transformer';
+import {
+  IsEnum,
+  IsInt,
+  IsOptional,
+  IsUUID,
+  Matches,
+  Max,
+  Min,
+} from 'class-validator';
 
 import { DashboardBucket } from '../domain/enums/dashboard-bucket.enum';
 import { DashboardPeriod } from '../domain/enums/dashboard-period.enum';
+import { MemberTopRank } from '../domain/enums/member-top-rank.enum';
 import { PartnerRankingSort } from '../domain/enums/partner-ranking-sort.enum';
 
 export class DashboardPeriodQueryDto {
@@ -62,4 +72,25 @@ export class PartnerDashboardSeriesQueryDto extends DashboardSeriesQueryDto {
   @IsOptional()
   @IsUUID()
   partnerId?: string;
+}
+
+export const MEMBER_TOP_DEFAULT_LIMIT = 10;
+export const MEMBER_TOP_MAX_LIMIT = 50;
+
+export class MemberDashboardTopQueryDto extends DashboardPeriodQueryDto {
+  @ApiProperty({ enum: MemberTopRank })
+  @IsEnum(MemberTopRank)
+  rank!: MemberTopRank;
+
+  @ApiPropertyOptional({
+    minimum: 1,
+    maximum: MEMBER_TOP_MAX_LIMIT,
+    default: MEMBER_TOP_DEFAULT_LIMIT,
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MEMBER_TOP_MAX_LIMIT)
+  limit?: number;
 }

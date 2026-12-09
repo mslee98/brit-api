@@ -14,11 +14,13 @@ import { UserRole } from '../users/domain/enums/user-role.enum';
 import {
   DashboardPeriodQueryDto,
   DashboardSeriesQueryDto,
+  MemberDashboardTopQueryDto,
 } from './dto/dashboard-query.dto';
 import { MemberDashboardBreakdownsResponseDto } from './dto/member-dashboard-breakdowns-response.dto';
 import { MemberDashboardHealthResponseDto } from './dto/member-dashboard-health-response.dto';
 import { MemberDashboardLiveResponseDto } from './dto/member-dashboard-live-response.dto';
 import { MemberDashboardSeriesResponseDto } from './dto/member-dashboard-series-response.dto';
+import { MemberDashboardTopResponseDto } from './dto/member-dashboard-top-response.dto';
 import { MemberDashboardSummaryResponseDto } from './dto/member-dashboard-summary-response.dto';
 import { MemberDashboardService } from './member-dashboard.service';
 
@@ -85,5 +87,16 @@ export class AdminMemberDashboardController {
     @Query() query: DashboardSeriesQueryDto,
   ): Promise<MemberDashboardSeriesResponseDto> {
     return this.memberDashboardService.getSeries(query);
+  }
+
+  @Get('top')
+  @ApiOperation({
+    summary: '회원 대시보드 — 구매·판매 금액, 분쟁·취소 건수 상위 회원',
+  })
+  @ApiOkResponse({ type: MemberDashboardTopResponseDto })
+  getTop(
+    @Query() query: MemberDashboardTopQueryDto,
+  ): Promise<MemberDashboardTopResponseDto> {
+    return this.memberDashboardService.getTop(query);
   }
 }

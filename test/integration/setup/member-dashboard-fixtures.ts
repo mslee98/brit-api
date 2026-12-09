@@ -12,6 +12,8 @@ export async function seedMemberUser(
     approvedAt?: string;
     rejectedAt?: string;
     suspendedAt?: string;
+    /** 주면 user_profiles도 만든다 */
+    name?: string;
   } = {},
 ): Promise<string> {
   const id = randomUUID();
@@ -31,6 +33,18 @@ export async function seedMemberUser(
       times.suspendedAt ?? null,
     ],
   );
+  if (times.name) {
+    await ds.query(
+      `INSERT INTO user_profiles (user_id, name, resident_registration_number, birth_date,
+         gender_code, mobile_carrier, pin_hash)
+       VALUES ($1, $2, $3, '1990-01-01', 'M', 'SKT', 'x')`,
+      [
+        id,
+        times.name,
+        `900101-${String(Math.floor(Math.random() * 1e7)).padStart(7, '0')}`,
+      ],
+    );
+  }
   return id;
 }
 

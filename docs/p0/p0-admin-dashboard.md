@@ -1,6 +1,6 @@
 # P0 Admin — 대시보드 API (회원 · 업체)
 
-> **문서 상태:** 계약 v0.6 · 2026-12-09 · **구현 중** — ✅ `buy_orders.expired_at` · ✅ KST 경계 유틸 + P8 KST 전환 · ✅ 업체 대시보드 P1~P7 전부 · ✅ 회원 M1 · M2 · M3 · M4 · M5 · M6 예정 (§7)
+> **문서 상태:** 계약 v0.7 · 2026-12-09 · **구현 중** — ✅ `buy_orders.expired_at` · ✅ KST 경계 유틸 + P8 KST 전환 · ✅ 업체 대시보드 P1~P7 전부 · ✅ 회원 대시보드 M1~M6 전부 · 다음: brit-admin 화면 (§7)
 > **범위:** 어드민 홈의 **회원 대시보드**(P2P 거래)와 **업체 대시보드**(CHARGE/REDEEM · 수수료 수익) 조회 API. 읽기만 한다 — 상태를 바꾸는 엔드포인트 없음.
 > **설계 원본:** `brit-admin/docs/admin-home-dashboard-design.md` v0.6 (데이터 정의 §1 · 결정 §4). 지표의 **뜻**은 그 문서, **경로·응답·계산 SQL 기준**은 이 문서가 SoT다.
 > **폴더(예정):** `src/modules/dashboards/` — 컨트롤러 2개(`admin-member-dashboard`, `admin-partner-dashboard`) + 서비스 2개. **타 모듈 Repository를 주입하지 않는다.** 여러 도메인을 가로지르는 읽기 집계라 `transactions/transaction-history.service.ts`와 같이 `@InjectDataSource()` + 읽기 전용 SQL만 쓴다. 순수 함수는 import해 재사용한다(`partners/utils/partner-fee-policy-select.util.ts` `selectApplicableFeePolicy`, `partners/utils/partner-fee.util.ts` `calculateTotalFee`).
@@ -237,7 +237,12 @@
   "newTraders": 7 }
 ```
 
-`newTraders`: 기간 내 **첫** 완료 거래가 있는 회원 수 (그 이전 완료 거래 없음).
+`newTraders`: 기간 내 **첫** 완료 거래가 있는 회원 수 (그 이전 완료 거래 없음, 구매·판매 무관).
+
+- 금액은 거래 Coin. `DISPUTE`(`requested_at`)·`CANCEL`(`cancelled_at`)은 구매자·판매자 **둘 다** 센다. `BUY`·`SELL`은 완료(`completed_at`).
+- 정렬: `BUY`·`SELL`은 금액 → 건수, `DISPUTE`·`CANCEL`은 건수 → 금액 내림차순, 같으면 `userId` (결과 고정). 금액은 숫자로 비교한다.
+- `name`은 `user_profiles.name`, 프로필이 없으면 `null`. `firstTradeInRange`: 그 회원의 첫 완료 거래가 이 기간 안.
+- `limit` 1~50 밖이면 `VALIDATION_ERROR`.
 
 ---
 
@@ -430,13 +435,14 @@ v2: p95 > 1초면 `daily_member_stats` · `daily_partner_stats`(KST 날짜 × �
 
 1. ✅ `kst-range` 유틸 + 테스트 → P8 KST 전환 (응답에 `timezone`·`todayDate` 추가, 업체 포털과 함께)
 2. 업체: ✅ P1 (`dashboards/partner-dashboard.service.ts`, 통합 테스트 `d1-partner-dashboard-summary`) → ✅ P5 · P6 (정책 타임라인 `utils/fee-policy-timeline.util.ts`, 통합 테스트 `d2-partner-dashboard-integrity-rates`) → ✅ P4 → ✅ P2 → ✅ P3 → ✅ P7 (통합 테스트 `d3-partner-dashboard-ranking-series`)
-3. 회원: ✅ M1 (`dashboards/member-dashboard.service.ts`, 통합 테스트 `d4-member-dashboard-summary`) → ✅ M2 (통합 테스트 `d5-member-dashboard-live`) → ✅ M4 (`d6-member-dashboard-health`, 판정 `utils/dashboard-signal.util.ts`) → ✅ M5 (`d7-member-dashboard-breakdowns`) → ✅ M3 (`d8-member-dashboard-series`) → M6
+3. 회원: ✅ M1 (`dashboards/member-dashboard.service.ts`, 통합 테스트 `d4-member-dashboard-summary`) → ✅ M2 (통합 테스트 `d5-member-dashboard-live`) → ✅ M4 (`d6-member-dashboard-health`, 판정 `utils/dashboard-signal.util.ts`) → ✅ M5 (`d7-member-dashboard-breakdowns`) → ✅ M3 (`d8-member-dashboard-series`) → ✅ M6 (`d9-member-dashboard-top`)
 4. brit-admin: 설계 §3 화면 (업체 → 회원), mock 모드 동시 작성
 
 ## 8. 변경 이력
 
 | 날짜 | 내용 |
 |---|---|
+| 2026-12-09 | v0.7 — M6 구현으로 회원·업체 API 전부 완료. `rank`에 `CANCEL` 반영, 정렬·동률 규칙과 `name` null 명시 |
 | 2026-12-09 | v0.6.2 — M3 구현. 추이 응답 머리(`DashboardSeriesMetaDto`)·버킷 키 SQL을 P3와 공용화, 추이 쿼리 DTO를 회원 공용/업체(`partnerId`)로 분리 |
 | 2026-12-09 | v0.6.1 — M5 구현. 요청 결말에 `PENDING_SELLER` 포함(생성 코호트의 지금 상태), 분쟁 처리 시간·반복 분쟁 회원을 `{ value, previous }`로, `coinAmount` 대상 명시 |
 | 2026-12-09 | v0.6 — M4 구현. 신호 모양을 `unit`·`value`·`threshold { warning, critical }`(각 `min`·`max`·`maxRatioToPreviousBps`)로 확정, 퍼널 `matched`에 거래 직행 포함, `stageMedians`를 `{ value, previous }`로, `matchAttempts` 추가 |

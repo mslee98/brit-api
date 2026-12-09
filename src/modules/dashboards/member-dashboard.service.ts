@@ -6,10 +6,13 @@ import { KST_TIME_ZONE } from '../../common/utils/kst-range.util';
 import { MAX_REF_IDS } from './dashboard.constants';
 import { MEMBER_HEALTH_THRESHOLDS } from './dashboard-thresholds';
 import { DashboardSignalUnit } from './domain/enums/dashboard-signal-unit.enum';
+import { MemberTopRank } from './domain/enums/member-top-rank.enum';
 import { MemberHealthSignalId } from './domain/enums/member-health-signal-id.enum';
 import {
   DashboardPeriodQueryDto,
   DashboardSeriesQueryDto,
+  MEMBER_TOP_DEFAULT_LIMIT,
+  MemberDashboardTopQueryDto,
 } from './dto/dashboard-query.dto';
 import {
   DashboardBreakdownItemDto,
@@ -19,6 +22,7 @@ import {
   MemberDashboardHealthResponseDto,
   MemberHealthSignalDto,
 } from './dto/member-dashboard-health-response.dto';
+import { MemberDashboardTopResponseDto } from './dto/member-dashboard-top-response.dto';
 import { MemberDashboardSeriesResponseDto } from './dto/member-dashboard-series-response.dto';
 import { MemberDashboardLiveResponseDto } from './dto/member-dashboard-live-response.dto';
 import { MemberDashboardSummaryResponseDto } from './dto/member-dashboard-summary-response.dto';
@@ -82,6 +86,49 @@ type DisputeHandlingRow = {
   unassigned_median: string | null;
   repeat_members: number;
 };
+
+/**
+ * M6 기준별 (회원, 거래) 행 SQL. 기간 조건은 $1·$2. 금액은 거래 Coin.
+ * DISPUTE·CANCEL은 구매자·판매자 둘 다 센다.
+ */
+const TOP_SOURCE_SQL: Record<MemberTopRank, string> = {
+  BUY: `
+    SELECT t.buyer_user_id AS user_id, t.coin_amount
+    FROM trades t
+    WHERE t.status::text = 'COMPLETED' AND t.completed_at >= $1 AND t.completed_at < $2`,
+  SELL: `
+    SELECT t.seller_user_id AS user_id, t.coin_amount
+    FROM trades t
+    WHERE t.status::text = 'COMPLETED' AND t.completed_at >= $1 AND t.completed_at < $2`,
+  DISPUTE: `
+    SELECT v.user_id, t.coin_amount
+    FROM trade_disputes d
+    JOIN trades t ON t.id = d.trade_id
+    CROSS JOIN LATERAL (VALUES (t.buyer_user_id), (t.seller_user_id)) AS v(user_id)
+    WHERE d.requested_at >= $1 AND d.requested_at < $2`,
+  CANCEL: `
+    SELECT v.user_id, t.coin_amount
+    FROM trades t
+    CROSS JOIN LATERAL (VALUES (t.buyer_user_id), (t.seller_user_id)) AS v(user_id)
+    WHERE t.status::text = 'CANCELLED' AND t.cancelled_at >= $1 AND t.cancelled_at < $2`,
+};
+
+/** 금액 기준이면 금액→건수, 건수 기준이면 건수→금액. 같으면 user_id (결과 고정) */
+const TOP_SORT_COLUMNS: Record<MemberTopRank, readonly string[]> = {
+  BUY: ['coin_amount', 'count'],
+  SELL: ['coin_amount', 'count'],
+  DISPUTE: ['count', 'coin_amount'],
+  CANCEL: ['count', 'coin_amount'],
+};
+
+/** 숫자 열(bigint·int)로 정렬하도록 테이블 별칭을 붙인다 — 바깥 SELECT의 ::text 별칭으로 정렬하지 않게 */
+function topOrderSql(rank: MemberTopRank, alias: string): string {
+  return [...TOP_SORT_COLUMNS[rank], 'user_id']
+    .map((column) =>
+      column === 'user_id' ? `${alias}.user_id` : `${alias}.${column} DESC`,
+    )
+    .join(', ');
+}
 
 type SeriesMetric = 'completed' | 'created' | 'cancelled' | 'disputes';
 
@@ -780,6 +827,87 @@ export class MemberDashboardService {
       timezone: KST_TIME_ZONE,
       asOf: now.toISOString(),
       items: [...buckets.values()],
+    };
+  }
+
+  /** M6 — 회원별 상위 N + 기간 내 첫 거래 회원 수 */
+  async getTop(
+    query: MemberDashboardTopQueryDto,
+    now = new Date(),
+  ): Promise<MemberDashboardTopResponseDto> {
+    const resolved = resolveDashboardRange(query.period, query.date, now);
+    const window = resolved.current;
+    const limit = query.limit ?? MEMBER_TOP_DEFAULT_LIMIT;
+
+    const [items, newTraderRows] = await Promise.all([
+      this.dataSource.query<
+        {
+          user_id: string;
+          name: string | null;
+          login_id: string;
+          count: number;
+          coin_amount: string;
+          first_trade_in_range: boolean;
+        }[]
+      >(
+        `
+        WITH source AS (${TOP_SOURCE_SQL[query.rank]}),
+        ranked AS (
+          SELECT agg.user_id, agg.count, agg.coin_amount
+          FROM (
+            SELECT user_id, COUNT(*)::int AS count, SUM(coin_amount) AS coin_amount
+            FROM source
+            GROUP BY user_id
+          ) agg
+          ORDER BY ${topOrderSql(query.rank, 'agg')}
+          LIMIT $3
+        )
+        SELECT r.user_id::text AS user_id, p.name, u.login_id,
+          r.count, r.coin_amount::text AS coin_amount,
+          NOT EXISTS (
+            SELECT 1 FROM trades e
+            WHERE e.status::text = 'COMPLETED' AND e.completed_at < $1
+              AND (e.buyer_user_id = r.user_id OR e.seller_user_id = r.user_id)
+          ) AND EXISTS (
+            SELECT 1 FROM trades e
+            WHERE e.status::text = 'COMPLETED' AND e.completed_at >= $1 AND e.completed_at < $2
+              AND (e.buyer_user_id = r.user_id OR e.seller_user_id = r.user_id)
+          ) AS first_trade_in_range
+        FROM ranked r
+        JOIN users u ON u.id = r.user_id
+        LEFT JOIN user_profiles p ON p.user_id = r.user_id
+        ORDER BY ${topOrderSql(query.rank, 'r')}
+        `,
+        [window.start, window.end, limit],
+      ),
+      this.dataSource.query<{ count: number }[]>(
+        `
+        SELECT COUNT(*)::int AS count FROM (
+          SELECT v.user_id, MIN(t.completed_at) AS first_completed_at
+          FROM trades t
+          CROSS JOIN LATERAL (VALUES (t.buyer_user_id), (t.seller_user_id)) AS v(user_id)
+          WHERE t.status::text = 'COMPLETED' AND t.completed_at < $2
+          GROUP BY v.user_id
+        ) firsts
+        WHERE firsts.first_completed_at >= $1
+        `,
+        [window.start, window.end],
+      ),
+    ]);
+
+    return {
+      ...resolved.response,
+      asOf: now.toISOString(),
+      rank: query.rank,
+      items: items.map((row) => ({
+        userId: row.user_id,
+        name: row.name,
+        loginId: row.login_id,
+        count: Number(row.count),
+        coinAmount: row.coin_amount,
+        firstTradeInRange: row.first_trade_in_range,
+      })),
+      newTraders: Number(newTraderRows[0]?.count ?? 0),
     };
   }
 }
