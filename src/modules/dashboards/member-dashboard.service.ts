@@ -2,13 +2,34 @@ import { Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 
+import { MAX_REF_IDS } from './dashboard.constants';
 import { DashboardPeriodQueryDto } from './dto/dashboard-query.dto';
+import { MemberDashboardLiveResponseDto } from './dto/member-dashboard-live-response.dto';
 import { MemberDashboardSummaryResponseDto } from './dto/member-dashboard-summary-response.dto';
 import {
   resolveDashboardRange,
   type DashboardWindow,
 } from './utils/dashboard-range.util';
 import { ratioBps } from './utils/ratio.util';
+
+/** Coin 이체가 이보다 오래 걸리면 멈춘 거래로 본다 (AD-R8) */
+const TRANSFER_STUCK_MS = 30 * 60 * 1000;
+
+type MemberLiveRow = {
+  matching_count: number;
+  matching_coin: string;
+  seller_response_pending: number;
+  market_count: number;
+  market_remaining: string;
+  waiting_buyer_payment: number;
+  waiting_seller_confirmation: number;
+  coin_transferring: number;
+  payment_timeout: number;
+  disputed: number;
+  disputes_unassigned: number;
+  transfer_stuck_count: number;
+  transfer_stuck_ids: string[] | null;
+};
 
 /** 한 구간의 회원 대시보드 값. 금액은 ::text로 받은 문자열 */
 type MemberSummaryRow = {
@@ -188,5 +209,74 @@ export class MemberDashboardService {
       [window.start, window.end],
     );
     return rows[0];
+  }
+
+  /** M2 — 지금 상태. 30분 경계는 인자로 넘겨 now()에 묶지 않는다 */
+  async getLive(now = new Date()): Promise<MemberDashboardLiveResponseDto> {
+    const stuckBefore = new Date(now.getTime() - TRANSFER_STUCK_MS);
+    const rows = await this.dataSource.query<MemberLiveRow[]>(
+      `
+      WITH stuck_transfer AS (
+        SELECT t.id, t.coin_transfer_started_at
+        FROM trades t
+        WHERE t.status::text = 'COIN_TRANSFERRING'
+          AND t.coin_transfer_started_at < $1
+      )
+      SELECT
+        (SELECT COUNT(*) FROM buy_orders b
+          WHERE b.status::text IN ('MATCHING', 'REQUEST_PENDING'))::int AS matching_count,
+        (SELECT COALESCE(SUM(b.coin_amount - COALESCE(b.matched_coin_amount, 0)), 0) FROM buy_orders b
+          WHERE b.status::text IN ('MATCHING', 'REQUEST_PENDING'))::text AS matching_coin,
+        (SELECT COUNT(*) FROM trade_requests r
+          WHERE r.status::text = 'PENDING_SELLER')::int AS seller_response_pending,
+        (SELECT COUNT(*) FROM sell_orders s
+          WHERE s.status::text IN ('OPEN', 'PARTIALLY_MATCHED'))::int AS market_count,
+        (SELECT COALESCE(SUM(s.remaining_coin_amount), 0) FROM sell_orders s
+          WHERE s.status::text IN ('OPEN', 'PARTIALLY_MATCHED'))::text AS market_remaining,
+        (SELECT COUNT(*) FROM trades t
+          WHERE t.status::text = 'WAITING_BUYER_PAYMENT')::int AS waiting_buyer_payment,
+        (SELECT COUNT(*) FROM trades t
+          WHERE t.status::text = 'WAITING_SELLER_CONFIRMATION')::int AS waiting_seller_confirmation,
+        (SELECT COUNT(*) FROM trades t
+          WHERE t.status::text = 'COIN_TRANSFERRING')::int AS coin_transferring,
+        (SELECT COUNT(*) FROM trades t
+          WHERE t.status::text = 'PAYMENT_TIMEOUT')::int AS payment_timeout,
+        (SELECT COUNT(*) FROM trades t
+          WHERE t.status::text = 'DISPUTED')::int AS disputed,
+        (SELECT COUNT(*) FROM trade_disputes d
+          WHERE d.status::text = 'OPEN_UNASSIGNED')::int AS disputes_unassigned,
+        (SELECT COUNT(*) FROM stuck_transfer)::int AS transfer_stuck_count,
+        (SELECT (array_agg(st.id::text ORDER BY st.coin_transfer_started_at))[1:${MAX_REF_IDS}]
+          FROM stuck_transfer st) AS transfer_stuck_ids
+      `,
+      [stuckBefore],
+    );
+    const row = rows[0];
+    return {
+      asOf: now.toISOString(),
+      matching: {
+        count: Number(row.matching_count),
+        coinAmount: row.matching_coin,
+      },
+      sellerResponsePending: { count: Number(row.seller_response_pending) },
+      market: {
+        count: Number(row.market_count),
+        remainingCoinAmount: row.market_remaining,
+      },
+      tradesInProgress: {
+        WAITING_BUYER_PAYMENT: Number(row.waiting_buyer_payment),
+        WAITING_SELLER_CONFIRMATION: Number(row.waiting_seller_confirmation),
+        COIN_TRANSFERRING: Number(row.coin_transferring),
+      },
+      stuck: {
+        paymentTimeout: Number(row.payment_timeout),
+        disputed: Number(row.disputed),
+        disputesUnassigned: Number(row.disputes_unassigned),
+        transferOver30m: {
+          count: Number(row.transfer_stuck_count),
+          tradeIds: row.transfer_stuck_ids ?? [],
+        },
+      },
+    };
   }
 }

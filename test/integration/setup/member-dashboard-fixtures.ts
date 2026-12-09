@@ -58,7 +58,13 @@ export async function seedMemberBankAccount(
 export async function seedSellOrder(
   ds: DataSource,
   sellerUserId: string,
-  input: { coinAmount: string; createdAt: string },
+  input: {
+    coinAmount: string;
+    createdAt: string;
+    status?: 'OPEN' | 'PARTIALLY_MATCHED' | 'COMPLETED';
+    /** 없으면 전부 남음. 차액은 completed_coin_amount로 넣어 원장 CHECK를 맞춘다 */
+    remainingCoinAmount?: string;
+  },
 ): Promise<string> {
   const policyId = randomUUID();
   await ds.query(
@@ -70,15 +76,17 @@ export async function seedSellOrder(
   const id = randomUUID();
   await ds.query(
     `INSERT INTO sell_orders (id, order_number, seller_user_id, matching_policy_id,
-       original_coin_amount, remaining_coin_amount, minimum_trade_amount,
+       original_coin_amount, remaining_coin_amount, completed_coin_amount, minimum_trade_amount,
        min_split_ratio_bps_snapshot, status, created_at)
-     VALUES ($1, $2, $3, $4, $5, $5, 100, 1000, 'OPEN', $6)`,
+     VALUES ($1, $2, $3, $4, $5, $6, $5::bigint - $6::bigint, 100, 1000, $7, $8)`,
     [
       id,
       `S-${id.slice(0, 8)}`,
       sellerUserId,
       policyId,
       input.coinAmount,
+      input.remainingCoinAmount ?? input.coinAmount,
+      input.status ?? 'OPEN',
       input.createdAt,
     ],
   );
@@ -91,16 +99,18 @@ export async function seedBuyOrder(
   input: {
     coinAmount: string;
     createdAt: string;
-    status?: 'MATCHING' | 'COMPLETED' | 'CANCELLED' | 'EXPIRED';
+    status?:
+      'MATCHING' | 'REQUEST_PENDING' | 'COMPLETED' | 'CANCELLED' | 'EXPIRED';
     endedAt?: string;
+    matchedCoinAmount?: string;
   },
 ): Promise<string> {
   const id = randomUUID();
   const status = input.status ?? 'MATCHING';
   await ds.query(
     `INSERT INTO buy_orders (id, order_number, buyer_user_id, coin_amount, status, created_at,
-       cancelled_at, expired_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+       cancelled_at, expired_at, matched_coin_amount)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
     [
       id,
       `B-${id.slice(0, 8)}`,
@@ -110,6 +120,7 @@ export async function seedBuyOrder(
       input.createdAt,
       status === 'CANCELLED' ? (input.endedAt ?? null) : null,
       status === 'EXPIRED' ? (input.endedAt ?? null) : null,
+      input.matchedCoinAmount ?? null,
     ],
   );
   return id;
@@ -125,8 +136,16 @@ export async function seedTrade(
     sellerBankAccountId: string;
     coinAmount: string;
     createdAt: string;
-    status: 'WAITING_BUYER_PAYMENT' | 'COMPLETED' | 'CANCELLED';
+    status:
+      | 'WAITING_BUYER_PAYMENT'
+      | 'WAITING_SELLER_CONFIRMATION'
+      | 'COIN_TRANSFERRING'
+      | 'PAYMENT_TIMEOUT'
+      | 'DISPUTED'
+      | 'COMPLETED'
+      | 'CANCELLED';
     endedAt?: string;
+    coinTransferStartedAt?: string;
   },
 ): Promise<string> {
   const id = randomUUID();
@@ -134,9 +153,10 @@ export async function seedTrade(
     `INSERT INTO trades (id, trade_number, buy_order_id, sell_order_id, buyer_user_id, seller_user_id,
        seller_bank_account_id, seller_bank_code, seller_account_number, seller_account_holder_name,
        coin_amount, payment_amount, status, buyer_payment_timeout_seconds, buyer_payment_due_at,
-       seller_confirmation_timeout_seconds, created_at, completed_at, cancelled_at)
+       seller_confirmation_timeout_seconds, created_at, completed_at, cancelled_at,
+       coin_transfer_started_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, '088', '00000000', '홍길동', $8, $8, $9, 600,
-       $10::timestamptz + interval '10 minutes', 600, $10, $11, $12)`,
+       $10::timestamptz + interval '10 minutes', 600, $10, $11, $12, $13)`,
     [
       id,
       `T-${id.slice(0, 8)}`,
@@ -150,6 +170,7 @@ export async function seedTrade(
       input.createdAt,
       input.status === 'COMPLETED' ? (input.endedAt ?? null) : null,
       input.status === 'CANCELLED' ? (input.endedAt ?? null) : null,
+      input.coinTransferStartedAt ?? null,
     ],
   );
   return id;
@@ -171,7 +192,11 @@ export async function seedTradeEvent(
 export async function seedDispute(
   ds: DataSource,
   tradeId: string,
-  input: { requestedAt: string; resolvedAt?: string },
+  input: {
+    requestedAt: string;
+    resolvedAt?: string;
+    status?: 'OPEN_UNASSIGNED' | 'ASSIGNED' | 'RESOLVED';
+  },
 ): Promise<void> {
   await ds.query(
     `INSERT INTO trade_disputes (dispute_number, trade_id, reason_code, status, requested_at, resolved_at)
@@ -179,9 +204,33 @@ export async function seedDispute(
     [
       `D-${randomUUID().slice(0, 8)}`,
       tradeId,
-      input.resolvedAt ? 'RESOLVED' : 'OPEN_UNASSIGNED',
+      input.status ?? (input.resolvedAt ? 'RESOLVED' : 'OPEN_UNASSIGNED'),
       input.requestedAt,
       input.resolvedAt ?? null,
+    ],
+  );
+}
+
+export async function seedTradeRequest(
+  ds: DataSource,
+  input: {
+    buyOrderId: string;
+    sellOrderId: string;
+    buyerUserId: string;
+    sellerUserId: string;
+    status: 'PENDING_SELLER' | 'ACCEPTED' | 'EXPIRED';
+  },
+): Promise<void> {
+  await ds.query(
+    `INSERT INTO trade_requests (buy_order_id, sell_order_id, buyer_user_id, seller_user_id,
+       requested_coin_amount, match_type, status, expires_at, origin)
+     VALUES ($1, $2, $3, $4, 100, 'EXACT', $5, now() + interval '10 minutes', 'MATCHING')`,
+    [
+      input.buyOrderId,
+      input.sellOrderId,
+      input.buyerUserId,
+      input.sellerUserId,
+      input.status,
     ],
   );
 }

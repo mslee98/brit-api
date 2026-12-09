@@ -6,6 +6,7 @@ import { FeeSettlementCycle } from '../partners/domain/enums/fee-settlement-cycl
 import { FeeRoundingRule } from '../partners/domain/enums/fee-rounding-rule.enum';
 import { PartnerStatus } from '../partners/domain/enums/partner-status.enum';
 import { KST_TIME_ZONE } from '../../common/utils/kst-range.util';
+import { MAX_REF_IDS } from './dashboard.constants';
 import { DashboardCheckLevel } from './domain/enums/dashboard-check-level.enum';
 import { PartnerIntegrityCheckId } from './domain/enums/partner-integrity-check-id.enum';
 import { PartnerRankingSort } from './domain/enums/partner-ranking-sort.enum';
@@ -81,8 +82,6 @@ const LEVEL_RANK: Record<DashboardCheckLevel, number> = {
 
 /** 수수료 누락·계산 불일치를 보는 최근 기간 */
 const INTEGRITY_LOOKBACK_MS = 90 * 24 * 60 * 60 * 1000;
-/** 감시 항목마다 돌려주는 관련 id 최대 개수 */
-const MAX_REF_IDS = 20;
 
 const INTEGRITY_LEVELS: Record<PartnerIntegrityCheckId, DashboardCheckLevel> = {
   FEE_MISSING: DashboardCheckLevel.CRITICAL,

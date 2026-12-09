@@ -12,6 +12,7 @@ import { ActiveAdminGuard } from '../admins/guards/active-admin.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { UserRole } from '../users/domain/enums/user-role.enum';
 import { DashboardPeriodQueryDto } from './dto/dashboard-query.dto';
+import { MemberDashboardLiveResponseDto } from './dto/member-dashboard-live-response.dto';
 import { MemberDashboardSummaryResponseDto } from './dto/member-dashboard-summary-response.dto';
 import { MemberDashboardService } from './member-dashboard.service';
 
@@ -35,5 +36,14 @@ export class AdminMemberDashboardController {
     @Query() query: DashboardPeriodQueryDto,
   ): Promise<MemberDashboardSummaryResponseDto> {
     return this.memberDashboardService.getSummary(query);
+  }
+
+  @Get('live')
+  @ApiOperation({
+    summary: '회원 대시보드 — 지금 매칭·거래소·진행 중·멈춘 거래',
+  })
+  @ApiOkResponse({ type: MemberDashboardLiveResponseDto })
+  getLive(): Promise<MemberDashboardLiveResponseDto> {
+    return this.memberDashboardService.getLive();
   }
 }
