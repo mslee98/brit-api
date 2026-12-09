@@ -23,6 +23,7 @@ import { PartnersModule } from './modules/partners/partners.module';
 import { SupportModule } from './modules/support/support.module';
 import { TradesModule } from './modules/trades/trades.module';
 import { TransactionsModule } from './modules/transactions/transactions.module';
+import { DashboardsModule } from './modules/dashboards/dashboards.module';
 import { UsersModule } from './modules/users/users.module';
 
 @Module({
@@ -60,6 +61,7 @@ import { UsersModule } from './modules/users/users.module';
     OrdersModule,
     MarketModule,
     TransactionsModule,
+    DashboardsModule,
     AuthModule,
   ],
   controllers: [AppController],

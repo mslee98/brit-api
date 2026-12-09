@@ -1,6 +1,6 @@
 # P0 Admin — 대시보드 API (회원 · 업체)
 
-> **문서 상태:** 계약 초안 v0.2 · 2026-12-09 · **구현 전** (이 문서를 확정한 뒤 구현한다)
+> **문서 상태:** 계약 v0.3 · 2026-12-09 · **구현 중** — ✅ `buy_orders.expired_at` · ✅ KST 경계 유틸 + P8 KST 전환 · ✅ P1 `partners/summary` · 나머지 예정 (§7)
 > **범위:** 어드민 홈의 **회원 대시보드**(P2P 거래)와 **업체 대시보드**(CHARGE/REDEEM · 수수료 수익) 조회 API. 읽기만 한다 — 상태를 바꾸는 엔드포인트 없음.
 > **설계 원본:** `brit-admin/docs/admin-home-dashboard-design.md` v0.6 (데이터 정의 §1 · 결정 §4). 지표의 **뜻**은 그 문서, **경로·응답·계산 SQL 기준**은 이 문서가 SoT다.
 > **폴더(예정):** `src/modules/dashboards/` — 컨트롤러 2개(`admin-member-dashboard`, `admin-partner-dashboard`) + 서비스 2개. **타 모듈 Repository를 주입하지 않는다.** 여러 도메인을 가로지르는 읽기 집계라 `transactions/transaction-history.service.ts`와 같이 `@InjectDataSource()` + 읽기 전용 SQL만 쓴다. 순수 함수는 import해 재사용한다(`partners/utils/partner-fee-policy-select.util.ts` `selectApplicableFeePolicy`, `partners/utils/partner-fee.util.ts` `calculateTotalFee`).
@@ -53,7 +53,7 @@
 ```
 
 - `partial: true` — 기간이 아직 끝나지 않음(오늘 포함). 직전 기간도 **같은 경과 시간까지만** 자르지 않는다(전체 기간 비교). 프론트는 `partial`이면 증감 옆에 '진행 중' 표시.
-- `ALL`이면 `from`은 첫 데이터 날, `previousRange: null`, 모든 `previous`는 `null`.
+- `ALL`이면 `from: null`(처음부터), `to`는 오늘, `partial: true`, `previousRange: null`, 모든 `previous`는 `null`.
 - 경계 계산: `date`(KST) → `from = (date 00:00 Asia/Seoul)` UTC 시각. SQL은 `col >= :fromUtc AND col < :toUtc` (인덱스 사용 가능하게 컬럼에 함수 씌우지 않는다).
 
 ### 2.3 추이 파라미터 (`bucket` · `from` · `to`)
@@ -293,7 +293,7 @@
 
 ```json
 {
-  "range": {}, "previousRange": {}, "asOf": "…",
+  "range": {}, "previousRange": {}, "asOf": "…", "partnerId": null,
   "fees": {
     "accrued": { "value": "41150", "previous": "41100" },
     "byType": { "CHARGE": "23250", "REDEEM": "17900" },
@@ -308,8 +308,8 @@
     "avgFeePerExchange": { "value": "124", "previous": "130" }
   },
   "exchanges": {
-    "CHARGE": { "completed": { "count": { "value": 210, "previous": 190 }, "amount": { "value": "4300000", "previous": "3900000" } }, "failed": { "count": { "value": 6, "previous": 4 } }, "reconciliationRequired": { "count": 2, "amount": "50000" } },
-    "REDEEM": { "completed": { "count": { "value": 120, "previous": 130 }, "amount": { "value": "2590000", "previous": "2800000" } }, "failed": { "count": { "value": 3, "previous": 2 } }, "reconciliationRequired": { "count": 0, "amount": "0" } },
+    "CHARGE": { "completedCount": { "value": 210, "previous": 190 }, "completedAmount": { "value": "4300000", "previous": "3900000" }, "failedCount": { "value": 6, "previous": 4 }, "reconciliationRequired": { "count": 2, "amount": "50000" } },
+    "REDEEM": { "completedCount": { "value": 120, "previous": 130 }, "completedAmount": { "value": "2590000", "previous": "2800000" }, "failedCount": { "value": 3, "previous": 2 }, "reconciliationRequired": { "count": 0, "amount": "0" } },
     "netFlow": { "value": "1710000", "previous": "1100000" },
     "durationMedianSeconds": { "value": 4, "previous": 5 }
   },
@@ -408,8 +408,8 @@ v2: p95 > 1초면 `daily_member_stats` · `daily_partner_stats`(KST 날짜 × �
 
 ## 7. 구현 순서
 
-1. `kst-range` 유틸 + 테스트 → P8 KST 전환 (작은 변경, 업체 포털과 함께)
-2. 업체: P1 → P5 → P6 → P4 → P2 → P3 → P7 (수익·감시 먼저)
+1. ✅ `kst-range` 유틸 + 테스트 → P8 KST 전환 (응답에 `timezone`·`todayDate` 추가, 업체 포털과 함께)
+2. 업체: ✅ P1 (`dashboards/partner-dashboard.service.ts`, 통합 테스트 `d1-partner-dashboard-summary`) → P5 → P6 → P4 → P2 → P3 → P7 (수익·감시 먼저)
 3. 회원: M1 → M2 → M4 → M5 → M3 → M6
 4. brit-admin: 설계 §3 화면 (업체 → 회원), mock 모드 동시 작성
 
@@ -417,5 +417,6 @@ v2: p95 > 1초면 `daily_member_stats` · `daily_partner_stats`(KST 날짜 × �
 
 | 날짜 | 내용 |
 |---|---|
+| 2026-12-09 | v0.3 — 구현 반영: `expired_at`, KST 유틸·P8 전환, P1. `ALL`의 `from`은 null로 확정. P1 응답 이름 확정(`completedCount`·`completedAmount`·`failedCount`, `avgFeePerExchange`는 건이 없으면 null) |
 | 2026-12-09 | v0.2 — `buy_orders.expired_at` 추가로 만료 건수를 근사 대신 정확히 센다. 서버 캐시 제거(v1), 집계는 `DataSource` 읽기 전용 SQL · `calculateTotalFee` 재사용 |
 | 2026-12-09 | v0.1 — 설계 문서 v0.6 §2를 계약으로 옮김. 엔티티·enum·인덱스 실측 반영(`trade_requests.rejection_reason_code`, `partner_coin_wallets`, 업체 포털·어드민 업체 요약이 UTC인 점 등). 오류 코드 `DASHBOARD_INVALID_PERIOD`·`DASHBOARD_RANGE_TOO_LARGE` 신규, 업체 대시보드 `FORBIDDEN` |
