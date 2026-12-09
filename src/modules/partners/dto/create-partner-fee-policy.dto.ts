@@ -6,8 +6,8 @@ import {
   IsISO8601,
   IsOptional,
   IsString,
+  Length,
   Max,
-  MaxLength,
   Min,
 } from 'class-validator';
 
@@ -73,9 +73,12 @@ export class CreatePartnerFeePolicyDto {
   @IsBoolean()
   isActive?: boolean;
 
-  @ApiPropertyOptional({ example: '초기 수수료 0.7%' })
-  @IsOptional()
+  @ApiProperty({
+    example: '초기 수수료 0.7%',
+    description:
+      '등록 사유 (감사 로그, 5~500자). 정책은 사유와 함께 단독 등록한다 (D-17)',
+  })
   @IsString()
-  @MaxLength(500)
-  reason?: string;
+  @Length(5, 500)
+  reason!: string;
 }

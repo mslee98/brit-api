@@ -63,7 +63,7 @@
 - 폐기(revoke)·webhook·scope 변경은 Admin 전용
 - 감사 로그 actor는 담당자 `userId`, reason은 고정 문구
 
-Admin 수수료: `GET|POST /v1/admin/partners/:id/fee-policies`, `POST .../deactivate`.  
+Admin 수수료: `GET|POST /v1/admin/partners/:id/fee-policies`, `POST .../deactivate`. 등록은 정책 한 건씩 사유(`reason` 5~500자, 감사 로그)와 함께 받는다(D-17). 종료 시각 없는 0%·고정 0원 정책은 `PARTNER_FEE_POLICY_ZERO_RATE_REQUIRES_END` — 0%는 기간 한정 프로모션만(D-16). 기간 역전은 `PARTNER_FEE_POLICY_INVALID_PERIOD`.  
 Admin 준비: `POST .../assets`, `POST .../user-links`, 해제 `POST .../user-links/:linkId/unlink`.  
 사용자 연결은 POL-LINK-001(업체별 1:1, 해제 이력 보존): 같은 업체 다른 키 → `PARTNER_USER_ALREADY_LINKED`, 타 사용자 키 → `PARTNER_USER_LINK_ALREADY_EXISTS`. 정책 SoT `brit-front/docs/domains/merchant.md` §5.1.  
 CHARGE/REDEEM: `POST /v1/partner/exchanges/charge|redeem` (Client Secret + scope, 업체 ACTIVE).  

@@ -195,6 +195,15 @@ export class PartnerDomainException {
     });
   }
 
+  /** 계약(종료일 없음)은 0%·고정 0원일 수 없다 — 0%는 기간 한정 프로모션만 (D-16) */
+  static feePolicyZeroRateRequiresEnd(): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_FEE_POLICY_ZERO_RATE_REQUIRES_END',
+      message:
+        '수수료 0%는 적용 종료 시각이 있는 기간 한정 정책으로만 등록할 수 있어요.',
+    });
+  }
+
   static partnerNotActive(): BadRequestException {
     return new BadRequestException({
       code: 'PARTNER_NOT_ACTIVE',

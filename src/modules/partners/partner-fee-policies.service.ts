@@ -86,6 +86,13 @@ export class PartnerFeePoliciesService {
     if (effectiveTo && effectiveTo <= effectiveFrom) {
       throw PartnerDomainException.feePolicyInvalidPeriod();
     }
+    if (
+      !effectiveTo &&
+      dto.feeRateBps === 0 &&
+      (dto.fixedFeeAmount ?? 0) === 0
+    ) {
+      throw PartnerDomainException.feePolicyZeroRateRequiresEnd();
+    }
 
     return this.dataSource.transaction(async (manager) => {
       const repo = manager.getRepository(PartnerFeePolicyEntity);
@@ -121,7 +128,7 @@ export class PartnerFeePoliciesService {
           effectiveTo: saved.effectiveTo?.toISOString() ?? null,
           isActive: saved.isActive,
         },
-        reason: dto.reason?.trim() || null,
+        reason: dto.reason.trim(),
         ipAddress,
       });
 
