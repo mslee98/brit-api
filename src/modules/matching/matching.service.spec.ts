@@ -574,8 +574,12 @@ describe('MatchingService (Browse+Select)', () => {
       createdAt: old,
     });
 
+    const before = Date.now();
     await matchingService.expireBuyOrder('buy-old');
-    expect(store.buyOrders.get('buy-old')!.status).toBe(BuyOrderStatus.EXPIRED);
+    const expired = store.buyOrders.get('buy-old')!;
+    expect(expired.status).toBe(BuyOrderStatus.EXPIRED);
+    expect(expired.expiredAt).toBeInstanceOf(Date);
+    expect(expired.expiredAt!.getTime()).toBeGreaterThanOrEqual(before);
   });
 
   it('applyToSellOrder Exact reserves sell and sets REQUEST_PENDING', async () => {

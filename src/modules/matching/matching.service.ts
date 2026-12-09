@@ -173,8 +173,10 @@ export class MatchingService {
     if (buyOrder.status !== BuyOrderStatus.MATCHING) {
       throw MatchingDomainException.buyOrderNotMatchable();
     }
-    if (this.isBuyOrderTimedOut(buyOrder, new Date())) {
+    const checkedAt = new Date();
+    if (this.isBuyOrderTimedOut(buyOrder, checkedAt)) {
       buyOrder.status = BuyOrderStatus.EXPIRED;
+      buyOrder.expiredAt = checkedAt;
       buyOrder.nextMatchableAt = null;
       await buyOrderRepository.save(buyOrder);
       throw MatchingDomainException.buyOrderNotMatchable();
@@ -788,10 +790,12 @@ export class MatchingService {
       if (!buyOrder || buyOrder.status !== BuyOrderStatus.MATCHING) {
         return;
       }
-      if (!this.isBuyOrderTimedOut(buyOrder, new Date())) {
+      const now = new Date();
+      if (!this.isBuyOrderTimedOut(buyOrder, now)) {
         return;
       }
       buyOrder.status = BuyOrderStatus.EXPIRED;
+      buyOrder.expiredAt = now;
       buyOrder.nextMatchableAt = null;
       await repository.save(buyOrder);
     });

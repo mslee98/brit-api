@@ -101,6 +101,10 @@ export class BuyOrderEntity {
   @Column({ type: 'timestamptz', name: 'cancelled_at', nullable: true })
   cancelledAt!: Date | null;
 
+  /** MATCHING 세션 TTL 만료 시각 (status = EXPIRED). 대시보드 만료 집계 기준 */
+  @Column({ type: 'timestamptz', name: 'expired_at', nullable: true })
+  expiredAt!: Date | null;
+
   @UpdateDateColumn({ type: 'timestamptz', name: 'updated_at' })
   updatedAt!: Date;
 }

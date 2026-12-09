@@ -59,7 +59,7 @@ BuyOrder MATCHING
 
 ## Worker
 
-`MATCHING AND created_at + 900s <= now` → `EXPIRED`. Trade 생성 금지.
+`MATCHING AND created_at + 900s <= now` → `EXPIRED`. Trade 생성 금지. 만료 시 `buy_orders.expired_at = now`를 함께 기록한다(Worker `expireBuyOrder`와 신청 시점 TTL 확인 두 경로 모두, 2026-12-09 — 대시보드 만료 집계 기준).
 
 ## 예외
 
