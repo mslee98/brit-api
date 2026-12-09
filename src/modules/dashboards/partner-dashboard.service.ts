@@ -2,11 +2,34 @@ import { Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 
+import { FeeSettlementCycle } from '../partners/domain/enums/fee-settlement-cycle.enum';
 import { FeeRoundingRule } from '../partners/domain/enums/fee-rounding-rule.enum';
 import { PartnerStatus } from '../partners/domain/enums/partner-status.enum';
+import { KST_TIME_ZONE } from '../../common/utils/kst-range.util';
 import { DashboardCheckLevel } from './domain/enums/dashboard-check-level.enum';
 import { PartnerIntegrityCheckId } from './domain/enums/partner-integrity-check-id.enum';
-import { PartnerDashboardSummaryQueryDto } from './dto/dashboard-query.dto';
+import { PartnerRankingSort } from './domain/enums/partner-ranking-sort.enum';
+import {
+  DashboardPeriodQueryDto,
+  DashboardSeriesQueryDto,
+  PartnerDashboardRankingQueryDto,
+  PartnerDashboardSummaryQueryDto,
+} from './dto/dashboard-query.dto';
+import {
+  LimitedPolicyContractRatesDto,
+  LimitedPolicyItemDto,
+  PartnerDashboardLimitedPoliciesResponseDto,
+} from './dto/partner-dashboard-limited-policies-response.dto';
+import {
+  PartnerDashboardRankingResponseDto,
+  PartnerRankingFiguresDto,
+  PartnerRankingItemDto,
+} from './dto/partner-dashboard-ranking-response.dto';
+import {
+  PartnerDashboardReceivablesResponseDto,
+  PartnerReceivableItemDto,
+} from './dto/partner-dashboard-receivables-response.dto';
+import { PartnerDashboardSeriesResponseDto } from './dto/partner-dashboard-series-response.dto';
 import {
   PartnerDashboardIntegrityResponseDto,
   PartnerIntegrityCheckDto,
@@ -18,6 +41,8 @@ import {
 } from './dto/partner-dashboard-rates-response.dto';
 import { PartnerDashboardSummaryResponseDto } from './dto/partner-dashboard-summary-response.dto';
 import {
+  dashboardBucketKey,
+  resolveDashboardBuckets,
   resolveDashboardRange,
   type DashboardWindow,
 } from './utils/dashboard-range.util';
@@ -25,6 +50,8 @@ import {
   applicablePolicyAt,
   contractPolicyAt,
   evaluatePartnerPolicies,
+  isLimitedPolicy,
+  targetsOf,
   type ExchangeTarget,
   type PolicySnapshot,
 } from './utils/fee-policy-timeline.util';
@@ -34,6 +61,8 @@ import {
 } from './utils/promotion-discount.util';
 
 const EXCHANGE_TYPES = ['CHARGE', 'REDEEM'] as const;
+const BPS_SCALE = 10000n;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const LEVEL_RANK: Record<DashboardCheckLevel, number> = {
   CRITICAL: 0,
@@ -60,6 +89,8 @@ const INTEGRITY_LEVELS: Record<PartnerIntegrityCheckId, DashboardCheckLevel> = {
 const INTEGRITY_ORDER = Object.values(PartnerIntegrityCheckId).sort(
   (a, b) => LEVEL_RANK[INTEGRITY_LEVELS[a]] - LEVEL_RANK[INTEGRITY_LEVELS[b]],
 );
+
+type PolicyRow = PolicySnapshot & { settlementCycle: FeeSettlementCycle };
 
 type IntegrityRow = { partner_id: string; count: number; ref_ids: string[] };
 type ExchangeType = (typeof EXCHANGE_TYPES)[number];
@@ -90,6 +121,7 @@ type SummaryWindowValues = {
 };
 
 type FeeRow = {
+  partner_id: string;
   exchange_type: string;
   fee: string;
   gross: string;
@@ -104,7 +136,18 @@ type FeeRow = {
   unclassified_fee: string;
 };
 
+type ExchangeRow = {
+  partner_id: string;
+  exchange_type: string;
+  completed_count: number;
+  completed_amount: string;
+  failed_count: number;
+};
+
 type LimitedRow = {
+  partner_id: string;
+  fee_policy_id: string;
+  accrued_at: Date;
   gross_amount: string;
   total_fee_amount: string;
   contract_fee_rate_bps: number | null;
@@ -293,9 +336,9 @@ export class PartnerDashboardService {
       if (!isExchangeType(row.exchange_type)) {
         continue;
       }
-      values.completedCount[row.exchange_type] = Number(row.completed_count);
-      values.completedAmount[row.exchange_type] = BigInt(row.completed_amount);
-      values.failedCount[row.exchange_type] = Number(row.failed_count);
+      values.completedCount[row.exchange_type] += Number(row.completed_count);
+      values.completedAmount[row.exchange_type] += BigInt(row.completed_amount);
+      values.failedCount[row.exchange_type] += Number(row.failed_count);
     }
     return values;
   }
@@ -307,7 +350,7 @@ export class PartnerDashboardService {
   ): Promise<FeeRow[]> {
     return this.dataSource.query<FeeRow[]>(
       `
-      SELECT a.exchange_type::text AS exchange_type,
+      SELECT a.partner_id AS partner_id, a.exchange_type::text AS exchange_type,
         COALESCE(SUM(a.total_fee_amount) FILTER (WHERE a.status::text <> 'VOID'), 0)::text AS fee,
         COALESCE(SUM(a.gross_amount) FILTER (WHERE a.status::text <> 'VOID'), 0)::text AS gross,
         (COUNT(*) FILTER (WHERE a.status::text <> 'VOID'))::int AS count,
@@ -327,7 +370,7 @@ export class PartnerDashboardService {
       JOIN partner_fee_policies p ON p.id = a.fee_policy_id
       WHERE a.accrued_at >= $1 AND a.accrued_at < $2
         AND ($3::uuid IS NULL OR a.partner_id = $3::uuid)
-      GROUP BY a.exchange_type
+      GROUP BY a.partner_id, a.exchange_type
       `,
       [window.start, window.end, partnerId],
     );
@@ -343,7 +386,9 @@ export class PartnerDashboardService {
   ): Promise<LimitedRow[]> {
     return this.dataSource.query<LimitedRow[]>(
       `
-      SELECT a.gross_amount::text AS gross_amount,
+      SELECT a.partner_id AS partner_id, a.fee_policy_id AS fee_policy_id,
+        a.accrued_at AS accrued_at,
+        a.gross_amount::text AS gross_amount,
         a.total_fee_amount::text AS total_fee_amount,
         c.fee_rate_bps AS contract_fee_rate_bps,
         c.fixed_fee_amount::text AS contract_fixed_fee_amount,
@@ -373,17 +418,10 @@ export class PartnerDashboardService {
   private queryExchanges(
     window: DashboardWindow,
     partnerId: string | null,
-  ): Promise<
-    {
-      exchange_type: string;
-      completed_count: number;
-      completed_amount: string;
-      failed_count: number;
-    }[]
-  > {
-    return this.dataSource.query(
+  ): Promise<ExchangeRow[]> {
+    return this.dataSource.query<ExchangeRow[]>(
       `
-      SELECT e.exchange_type::text AS exchange_type,
+      SELECT e.partner_id AS partner_id, e.exchange_type::text AS exchange_type,
         (COUNT(*) FILTER (WHERE e.status::text = 'COMPLETED'
           AND e.completed_at >= $1 AND e.completed_at < $2))::int AS completed_count,
         COALESCE(SUM(e.amount) FILTER (WHERE e.status::text = 'COMPLETED'
@@ -394,7 +432,7 @@ export class PartnerDashboardService {
       WHERE ((e.completed_at >= $1 AND e.completed_at < $2)
           OR (e.failed_at >= $1 AND e.failed_at < $2))
         AND ($3::uuid IS NULL OR e.partner_id = $3::uuid)
-      GROUP BY e.exchange_type
+      GROUP BY e.partner_id, e.exchange_type
       `,
       [window.start, window.end, partnerId],
     );
@@ -456,33 +494,50 @@ export class PartnerDashboardService {
   private async loadReconciliationRequired(
     partnerId: string | null,
   ): Promise<Record<ExchangeType, { count: number; amount: string }>> {
-    const rows = await this.dataSource.query<
-      { exchange_type: string; count: number; amount: string }[]
-    >(
+    const rows = await this.queryReconciliationRequired(partnerId);
+    const totals = {
+      CHARGE: { count: 0, amount: 0n },
+      REDEEM: { count: 0, amount: 0n },
+    };
+    for (const row of rows) {
+      if (isExchangeType(row.exchange_type)) {
+        totals[row.exchange_type].count += Number(row.count);
+        totals[row.exchange_type].amount += BigInt(row.amount);
+      }
+    }
+    return {
+      CHARGE: {
+        count: totals.CHARGE.count,
+        amount: totals.CHARGE.amount.toString(),
+      },
+      REDEEM: {
+        count: totals.REDEEM.count,
+        amount: totals.REDEEM.amount.toString(),
+      },
+    };
+  }
+
+  /** 지금 RECONCILIATION_REQUIRED — 업체·유형별 */
+  private queryReconciliationRequired(partnerId: string | null): Promise<
+    {
+      partner_id: string;
+      exchange_type: string;
+      count: number;
+      amount: string;
+    }[]
+  > {
+    return this.dataSource.query(
       `
-      SELECT e.exchange_type::text AS exchange_type,
+      SELECT e.partner_id AS partner_id, e.exchange_type::text AS exchange_type,
         COUNT(*)::int AS count,
         COALESCE(SUM(e.amount), 0)::text AS amount
       FROM partner_exchanges e
       WHERE e.status::text = 'RECONCILIATION_REQUIRED'
         AND ($1::uuid IS NULL OR e.partner_id = $1::uuid)
-      GROUP BY e.exchange_type
+      GROUP BY e.partner_id, e.exchange_type
       `,
       [partnerId],
     );
-    const result = {
-      CHARGE: { count: 0, amount: '0' },
-      REDEEM: { count: 0, amount: '0' },
-    };
-    for (const row of rows) {
-      if (isExchangeType(row.exchange_type)) {
-        result[row.exchange_type] = {
-          count: Number(row.count),
-          amount: row.amount,
-        };
-      }
-    }
-    return result;
   }
 
   /** 기간 내 생성된 Intent 코호트의 지금 상태 (D 전환율) */
@@ -648,29 +703,6 @@ export class PartnerDashboardService {
       this.loadPolicies(),
     ]);
 
-    const rateFor = (
-      partnerPolicies: PolicySnapshot[],
-      target: ExchangeTarget,
-    ): PartnerRateDto | null => {
-      const current = applicablePolicyAt(partnerPolicies, target, now);
-      if (!current) {
-        return null;
-      }
-      const contract = contractPolicyAt(partnerPolicies, target, now);
-      const after = current.effectiveTo
-        ? applicablePolicyAt(partnerPolicies, target, current.effectiveTo)
-        : null;
-      return {
-        policyId: current.id,
-        rateBps: current.feeRateBps,
-        fixedFee: current.fixedFeeAmount,
-        limited: current.effectiveTo !== null,
-        effectiveTo: current.effectiveTo?.toISOString() ?? null,
-        contractRateBps: contract?.feeRateBps ?? null,
-        afterRateBps: after?.feeRateBps ?? null,
-      };
-    };
-
     return {
       asOf: now.toISOString(),
       items: partners.map((partner) => {
@@ -681,10 +713,461 @@ export class PartnerDashboardService {
           partnerId: partner.id,
           partnerName: partner.name,
           partnerStatus: partner.status,
-          CHARGE: rateFor(partnerPolicies, 'CHARGE'),
-          REDEEM: rateFor(partnerPolicies, 'REDEEM'),
+          CHARGE: currentRate(partnerPolicies, 'CHARGE', now),
+          REDEEM: currentRate(partnerPolicies, 'REDEEM', now),
         };
       }),
+    };
+  }
+
+  /** 업체별 순위 (P4) — 운영 중 업체는 실적이 없어도, 그 밖은 실적이 있을 때만 */
+  async getRanking(
+    query: PartnerDashboardRankingQueryDto,
+    now = new Date(),
+  ): Promise<PartnerDashboardRankingResponseDto> {
+    const resolved = resolveDashboardRange(query.period, query.date, now);
+    const sort = query.sort ?? PartnerRankingSort.FEE;
+    const [
+      partners,
+      policies,
+      feeRows,
+      limitedRows,
+      exchangeRows,
+      reconciliationRows,
+      wallets,
+    ] = await Promise.all([
+      this.loadPartners(Object.values(PartnerStatus)),
+      this.loadPolicies(),
+      this.queryFees(resolved.current, null),
+      this.queryLimitedAccruals(resolved.current, null),
+      this.queryExchanges(resolved.current, null),
+      this.queryReconciliationRequired(null),
+      this.dataSource.query<
+        { partner_id: string; available: string; credit_limit: string }[]
+      >(
+        `
+        SELECT w.partner_id AS partner_id,
+          w.available_balance::text AS available,
+          w.credit_limit::text AS credit_limit
+        FROM partner_coin_wallets w
+        `,
+      ),
+    ]);
+
+    const figures = new Map<string, RankingAccumulator>();
+    const figuresOf = (partnerId: string) => {
+      const existing = figures.get(partnerId);
+      if (existing) {
+        return existing;
+      }
+      const created = emptyRankingAccumulator();
+      figures.set(partnerId, created);
+      return created;
+    };
+
+    for (const row of feeRows) {
+      const target = figuresOf(row.partner_id);
+      target.fee += BigInt(row.fee);
+      target.feeGross += BigInt(row.gross);
+    }
+    const limitedByPartner = groupBy(limitedRows, (row) => row.partner_id);
+    for (const [partnerId, rows] of limitedByPartner) {
+      figuresOf(partnerId).promotionDiscount += summarizePromotionDiscount(
+        rows.map(toLimitedAccrualRow),
+      ).discount;
+    }
+    for (const row of exchangeRows) {
+      if (!isExchangeType(row.exchange_type)) {
+        continue;
+      }
+      const target = figuresOf(row.partner_id);
+      target.completedCount[row.exchange_type] += Number(row.completed_count);
+      target.completedAmount[row.exchange_type] += BigInt(row.completed_amount);
+      target.failedCount += Number(row.failed_count);
+    }
+    for (const row of reconciliationRows) {
+      const target = figuresOf(row.partner_id);
+      target.reconciliationCount += Number(row.count);
+      target.reconciliationAmount += BigInt(row.amount);
+    }
+
+    const total = emptyRankingAccumulator();
+    for (const value of figures.values()) {
+      addRankingAccumulator(total, value);
+    }
+    const walletOf = new Map(wallets.map((w) => [w.partner_id, w]));
+
+    const items: PartnerRankingItemDto[] = partners
+      .filter(
+        (partner) =>
+          partner.status === PartnerStatus.ACTIVE || figures.has(partner.id),
+      )
+      .map((partner) => {
+        const value = figures.get(partner.id) ?? emptyRankingAccumulator();
+        const partnerPolicies = policies.filter(
+          (p) => p.partnerId === partner.id,
+        );
+        const wallet = walletOf.get(partner.id);
+        return {
+          partnerId: partner.id,
+          partnerName: partner.name,
+          partnerStatus: partner.status,
+          rates: {
+            CHARGE: currentRate(partnerPolicies, 'CHARGE', now),
+            REDEEM: currentRate(partnerPolicies, 'REDEEM', now),
+          },
+          ...toRankingFigures(value),
+          feeShareBps: ratioBps(value.fee, total.fee),
+          creditUsageBps: wallet
+            ? creditUsageBps(
+                BigInt(wallet.available),
+                BigInt(wallet.credit_limit),
+              )
+            : null,
+        };
+      });
+
+    items.sort(
+      (a, b) =>
+        compareRanking(sort, a, b) ||
+        a.partnerName.localeCompare(b.partnerName),
+    );
+
+    return {
+      ...resolved.response,
+      asOf: now.toISOString(),
+      sort,
+      items,
+      total: toRankingFigures(total),
+    };
+  }
+
+  /** 받을 돈 (P2, 지금 기준) — 미정산 금액 큰 순 */
+  async getReceivables(
+    now = new Date(),
+  ): Promise<PartnerDashboardReceivablesResponseDto> {
+    const [rows, policies] = await Promise.all([
+      this.dataSource.query<
+        {
+          partner_id: string;
+          partner_name: string;
+          accrued: string;
+          count: number;
+          oldest_accrued_at: Date | null;
+          settled_total: string;
+        }[]
+      >(
+        `
+        SELECT a.partner_id AS partner_id, p.name AS partner_name,
+          COALESCE(SUM(a.total_fee_amount) FILTER (WHERE a.status::text = 'ACCRUED'), 0)::text AS accrued,
+          (COUNT(*) FILTER (WHERE a.status::text = 'ACCRUED'))::int AS count,
+          MIN(a.accrued_at) FILTER (WHERE a.status::text = 'ACCRUED') AS oldest_accrued_at,
+          COALESCE(SUM(a.total_fee_amount) FILTER (WHERE a.status::text = 'SETTLED'), 0)::text AS settled_total
+        FROM partner_fee_accruals a
+        JOIN partners p ON p.id = a.partner_id
+        WHERE a.status::text IN ('ACCRUED', 'SETTLED')
+        GROUP BY a.partner_id, p.name
+        `,
+      ),
+      this.loadPolicies(),
+    ]);
+
+    let totalAccrued = 0n;
+    let totalCount = 0;
+    const items: PartnerReceivableItemDto[] = rows.map((row) => {
+      totalAccrued += BigInt(row.accrued);
+      totalCount += Number(row.count);
+      const partnerPolicies = policies.filter(
+        (p) => p.partnerId === row.partner_id,
+      );
+      const policy =
+        applicablePolicyAt(partnerPolicies, 'CHARGE', now) ??
+        applicablePolicyAt(partnerPolicies, 'REDEEM', now);
+      return {
+        partnerId: row.partner_id,
+        partnerName: row.partner_name,
+        accrued: row.accrued,
+        count: Number(row.count),
+        oldestAccruedAt: row.oldest_accrued_at
+          ? new Date(row.oldest_accrued_at).toISOString()
+          : null,
+        settledTotal: row.settled_total,
+        settlementCycle: policy?.settlementCycle ?? null,
+      };
+    });
+    items.sort(
+      (a, b) =>
+        compareBigintDesc(a.accrued, b.accrued) ||
+        a.partnerName.localeCompare(b.partnerName),
+    );
+
+    return {
+      asOf: now.toISOString(),
+      total: { accrued: totalAccrued.toString(), count: totalCount },
+      items,
+    };
+  }
+
+  /** 추이 (P3) — 수수료·할인은 accrued_at, 원금·건수는 completed_at 기준. 빈 버킷은 0 */
+  async getSeries(
+    query: DashboardSeriesQueryDto,
+    now = new Date(),
+  ): Promise<PartnerDashboardSeriesResponseDto> {
+    const { window, keys } = resolveDashboardBuckets(
+      query.bucket,
+      query.from,
+      query.to,
+      now,
+    );
+    const partnerId = query.partnerId ?? null;
+    const unit = query.bucket.toLowerCase();
+    const [feeRows, exchangeRows, limitedRows] = await Promise.all([
+      this.dataSource.query<
+        { bucket: string; exchange_type: string; fee: string }[]
+      >(
+        `
+        SELECT to_char(date_trunc($3, a.accrued_at AT TIME ZONE '${KST_TIME_ZONE}'), 'YYYY-MM-DD') AS bucket,
+          a.exchange_type::text AS exchange_type,
+          COALESCE(SUM(a.total_fee_amount), 0)::text AS fee
+        FROM partner_fee_accruals a
+        WHERE a.accrued_at >= $1 AND a.accrued_at < $2
+          AND a.status::text <> 'VOID'
+          AND ($4::uuid IS NULL OR a.partner_id = $4::uuid)
+        GROUP BY 1, 2
+        `,
+        [window.start, window.end, unit, partnerId],
+      ),
+      this.dataSource.query<
+        {
+          bucket: string;
+          exchange_type: string;
+          count: number;
+          amount: string;
+        }[]
+      >(
+        `
+        SELECT to_char(date_trunc($3, e.completed_at AT TIME ZONE '${KST_TIME_ZONE}'), 'YYYY-MM-DD') AS bucket,
+          e.exchange_type::text AS exchange_type,
+          COUNT(*)::int AS count,
+          COALESCE(SUM(e.amount), 0)::text AS amount
+        FROM partner_exchanges e
+        WHERE e.status::text = 'COMPLETED'
+          AND e.completed_at >= $1 AND e.completed_at < $2
+          AND ($4::uuid IS NULL OR e.partner_id = $4::uuid)
+        GROUP BY 1, 2
+        `,
+        [window.start, window.end, unit, partnerId],
+      ),
+      this.queryLimitedAccruals(window, partnerId),
+    ]);
+
+    const buckets = new Map(
+      keys.map((key) => [
+        key,
+        {
+          fee: { CHARGE: 0n, REDEEM: 0n },
+          gross: { CHARGE: 0n, REDEEM: 0n },
+          count: { CHARGE: 0, REDEEM: 0 },
+          discount: 0n,
+        },
+      ]),
+    );
+    for (const row of feeRows) {
+      const bucket = buckets.get(row.bucket);
+      if (bucket && isExchangeType(row.exchange_type)) {
+        bucket.fee[row.exchange_type] += BigInt(row.fee);
+      }
+    }
+    for (const row of exchangeRows) {
+      const bucket = buckets.get(row.bucket);
+      if (bucket && isExchangeType(row.exchange_type)) {
+        bucket.gross[row.exchange_type] += BigInt(row.amount);
+        bucket.count[row.exchange_type] += Number(row.count);
+      }
+    }
+    const limitedByBucket = groupBy(limitedRows, (row) =>
+      dashboardBucketKey(query.bucket, new Date(row.accrued_at)),
+    );
+    for (const [key, rows] of limitedByBucket) {
+      const bucket = buckets.get(key);
+      if (bucket) {
+        bucket.discount += summarizePromotionDiscount(
+          rows.map(toLimitedAccrualRow),
+        ).discount;
+      }
+    }
+
+    return {
+      bucket: query.bucket,
+      from: query.from,
+      to: query.to,
+      timezone: KST_TIME_ZONE,
+      asOf: now.toISOString(),
+      partnerId,
+      items: [...buckets].map(([key, bucket]) => ({
+        key,
+        feeCharge: bucket.fee.CHARGE.toString(),
+        feeRedeem: bucket.fee.REDEEM.toString(),
+        promotionDiscount: bucket.discount.toString(),
+        grossCharge: bucket.gross.CHARGE.toString(),
+        grossRedeem: bucket.gross.REDEEM.toString(),
+        countCharge: bucket.count.CHARGE,
+        countRedeem: bucket.count.REDEEM,
+      })),
+    };
+  }
+
+  /** 기간 한정 정책 (P7) — 조회 기간과 겹치는 활성 기간 한정 정책, 끝나는 순 */
+  async getLimitedPolicies(
+    query: DashboardPeriodQueryDto,
+    now = new Date(),
+  ): Promise<PartnerDashboardLimitedPoliciesResponseDto> {
+    const resolved = resolveDashboardRange(query.period, query.date, now);
+    const window = resolved.current;
+    const [partners, policies, limitedRows] = await Promise.all([
+      this.loadPartners(Object.values(PartnerStatus)),
+      this.loadPolicies(),
+      this.queryLimitedAccruals(window, null),
+    ]);
+
+    const limited = policies
+      .filter(
+        (p) =>
+          isLimitedPolicy(p) &&
+          p.effectiveFrom < window.end &&
+          p.effectiveTo !== null &&
+          p.effectiveTo > window.start,
+      )
+      .sort(
+        (a, b) =>
+          (a.effectiveTo?.getTime() ?? 0) - (b.effectiveTo?.getTime() ?? 0),
+      );
+    if (limited.length === 0) {
+      return {
+        ...resolved.response,
+        asOf: now.toISOString(),
+        items: [],
+      };
+    }
+
+    const effectWindows = limited.map((policy) => {
+      const end = policy.effectiveTo ?? now;
+      const duringEnd = new Date(
+        Math.max(
+          policy.effectiveFrom.getTime(),
+          Math.min(end.getTime(), now.getTime()),
+        ),
+      );
+      const length = duringEnd.getTime() - policy.effectiveFrom.getTime();
+      return {
+        policy,
+        beforeStart: new Date(policy.effectiveFrom.getTime() - length),
+        duringEnd,
+      };
+    });
+
+    const [reasonRows, effectRows] = await Promise.all([
+      this.dataSource.query<{ target_id: string; reason: string | null }[]>(
+        `
+        SELECT DISTINCT ON (l.target_id) l.target_id::text AS target_id, l.reason
+        FROM audit_logs l
+        WHERE l.action_type = 'CREATE_PARTNER_FEE_POLICY'
+          AND l.target_id = ANY($1::text[])
+        ORDER BY l.target_id, l.created_at DESC
+        `,
+        [limited.map((p) => p.id)],
+      ),
+      this.dataSource.query<
+        {
+          policy_id: string;
+          during_count: number;
+          during_amount: string;
+          before_count: number;
+          before_amount: string;
+        }[]
+      >(
+        `
+        SELECT w.policy_id::text AS policy_id,
+          (COUNT(e.id) FILTER (WHERE e.completed_at >= w.during_start))::int AS during_count,
+          COALESCE(SUM(e.amount) FILTER (WHERE e.completed_at >= w.during_start), 0)::text AS during_amount,
+          (COUNT(e.id) FILTER (WHERE e.completed_at < w.during_start))::int AS before_count,
+          COALESCE(SUM(e.amount) FILTER (WHERE e.completed_at < w.during_start), 0)::text AS before_amount
+        FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::timestamptz[], $5::timestamptz[], $6::timestamptz[])
+          AS w(policy_id, partner_id, target, before_start, during_start, during_end)
+        LEFT JOIN partner_exchanges e ON e.partner_id = w.partner_id
+          AND e.status::text = 'COMPLETED'
+          AND (w.target = 'ALL' OR e.exchange_type::text = w.target)
+          AND e.completed_at >= w.before_start AND e.completed_at < w.during_end
+        GROUP BY w.policy_id
+        `,
+        [
+          effectWindows.map((w) => w.policy.id),
+          effectWindows.map((w) => w.policy.partnerId),
+          effectWindows.map((w) => w.policy.feeTarget),
+          effectWindows.map((w) => w.beforeStart),
+          effectWindows.map((w) => w.policy.effectiveFrom),
+          effectWindows.map((w) => w.duringEnd),
+        ],
+      ),
+    ]);
+
+    const nameOf = new Map(partners.map((p) => [p.id, p.name]));
+    const reasonOf = new Map(reasonRows.map((r) => [r.target_id, r.reason]));
+    const effectOf = new Map(effectRows.map((r) => [r.policy_id, r]));
+    const accrualsOf = groupBy(limitedRows, (row) => row.fee_policy_id);
+
+    const items: LimitedPolicyItemDto[] = limited.map((policy) => {
+      const effectiveTo = policy.effectiveTo ?? now;
+      const partnerPolicies = policies.filter(
+        (p) => p.partnerId === policy.partnerId,
+      );
+      const contractRates: LimitedPolicyContractRatesDto = {};
+      for (const target of targetsOf(policy)) {
+        contractRates[target] =
+          contractPolicyAt(partnerPolicies, target, policy.effectiveFrom)
+            ?.feeRateBps ?? null;
+      }
+      const accruals = accrualsOf.get(policy.id) ?? [];
+      const discount = summarizePromotionDiscount(
+        accruals.map(toLimitedAccrualRow),
+      );
+      const effect = effectOf.get(policy.id);
+      return {
+        policyId: policy.id,
+        partnerId: policy.partnerId,
+        partnerName: nameOf.get(policy.partnerId) ?? '',
+        target: policy.feeTarget,
+        rateBps: policy.feeRateBps,
+        contractRates,
+        effectiveFrom: policy.effectiveFrom.toISOString(),
+        effectiveTo: effectiveTo.toISOString(),
+        remainingDays:
+          effectiveTo <= now
+            ? 0
+            : Math.ceil((effectiveTo.getTime() - now.getTime()) / DAY_MS),
+        reason: reasonOf.get(policy.id) ?? null,
+        fee: accruals
+          .reduce((sum, row) => sum + BigInt(row.total_fee_amount), 0n)
+          .toString(),
+        cost: discount.discount.toString(),
+        unknownCount: discount.unknownCount,
+        effect: {
+          during: {
+            count: Number(effect?.during_count ?? 0),
+            amount: effect?.during_amount ?? '0',
+          },
+          before: {
+            count: Number(effect?.before_count ?? 0),
+            amount: effect?.before_amount ?? '0',
+          },
+        },
+      };
+    });
+
+    return {
+      ...resolved.response,
+      asOf: now.toISOString(),
+      items,
     };
   }
 
@@ -703,7 +1186,7 @@ export class PartnerDashboardService {
   }
 
   /** 정책 테이블은 업체 수 × 수 건이라 전부 읽어 메모리에서 타임라인을 계산한다 */
-  private async loadPolicies(): Promise<PolicySnapshot[]> {
+  private async loadPolicies(): Promise<PolicyRow[]> {
     const rows = await this.dataSource.query<
       {
         id: string;
@@ -715,12 +1198,13 @@ export class PartnerDashboardService {
         effective_to: Date | null;
         is_active: boolean;
         created_at: Date;
+        settlement_cycle: string;
       }[]
     >(
       `
       SELECT id, partner_id, fee_target::text AS fee_target, fee_rate_bps,
         fixed_fee_amount::text AS fixed_fee_amount, effective_from, effective_to,
-        is_active, created_at
+        is_active, created_at, settlement_cycle::text AS settlement_cycle
       FROM partner_fee_policies
       `,
     );
@@ -734,8 +1218,175 @@ export class PartnerDashboardService {
       effectiveTo: row.effective_to ? new Date(row.effective_to) : null,
       isActive: row.is_active,
       createdAt: new Date(row.created_at),
+      settlementCycle: row.settlement_cycle as FeeSettlementCycle,
     }));
   }
+}
+
+type RankingAccumulator = {
+  fee: bigint;
+  feeGross: bigint;
+  promotionDiscount: bigint;
+  completedCount: Record<ExchangeType, number>;
+  completedAmount: Record<ExchangeType, bigint>;
+  failedCount: number;
+  reconciliationCount: number;
+  reconciliationAmount: bigint;
+};
+
+function emptyRankingAccumulator(): RankingAccumulator {
+  return {
+    fee: 0n,
+    feeGross: 0n,
+    promotionDiscount: 0n,
+    completedCount: { CHARGE: 0, REDEEM: 0 },
+    completedAmount: { CHARGE: 0n, REDEEM: 0n },
+    failedCount: 0,
+    reconciliationCount: 0,
+    reconciliationAmount: 0n,
+  };
+}
+
+function addRankingAccumulator(
+  total: RankingAccumulator,
+  value: RankingAccumulator,
+): void {
+  total.fee += value.fee;
+  total.feeGross += value.feeGross;
+  total.promotionDiscount += value.promotionDiscount;
+  for (const type of EXCHANGE_TYPES) {
+    total.completedCount[type] += value.completedCount[type];
+    total.completedAmount[type] += value.completedAmount[type];
+  }
+  total.failedCount += value.failedCount;
+  total.reconciliationCount += value.reconciliationCount;
+  total.reconciliationAmount += value.reconciliationAmount;
+}
+
+function toRankingFigures(value: RankingAccumulator): PartnerRankingFiguresDto {
+  const completed = value.completedCount.CHARGE + value.completedCount.REDEEM;
+  return {
+    charge: {
+      count: value.completedCount.CHARGE,
+      amount: value.completedAmount.CHARGE.toString(),
+    },
+    redeem: {
+      count: value.completedCount.REDEEM,
+      amount: value.completedAmount.REDEEM.toString(),
+    },
+    fee: value.fee.toString(),
+    effectiveRateBps: ratioBps(value.fee, value.feeGross),
+    promotionDiscount: value.promotionDiscount.toString(),
+    failedCount: value.failedCount,
+    completionRateBps: ratioBps(
+      BigInt(completed),
+      BigInt(completed + value.failedCount),
+    ),
+    reconciliationRequired: {
+      count: value.reconciliationCount,
+      amount: value.reconciliationAmount.toString(),
+    },
+  };
+}
+
+/** 분자/분모 bps, 분모 0이면 null */
+function ratioBps(numerator: bigint, denominator: bigint): number | null {
+  return denominator === 0n
+    ? null
+    : Number((numerator * BPS_SCALE) / denominator);
+}
+
+/** 음수 잔액 / 마이너스 한도. 한도 0이면 null, 잔액이 0 이상이면 0 */
+function creditUsageBps(available: bigint, creditLimit: bigint): number | null {
+  if (creditLimit === 0n) {
+    return null;
+  }
+  return available >= 0n ? 0 : ratioBps(-available, creditLimit);
+}
+
+function compareBigintDesc(a: string, b: string): number {
+  const left = BigInt(a);
+  const right = BigInt(b);
+  return left === right ? 0 : left > right ? -1 : 1;
+}
+
+/** null은 늘 뒤로 */
+function compareNullableNumberDesc(a: number | null, b: number | null): number {
+  if (a === b) {
+    return 0;
+  }
+  if (a === null) {
+    return 1;
+  }
+  if (b === null) {
+    return -1;
+  }
+  return b - a;
+}
+
+function compareRanking(
+  sort: PartnerRankingSort,
+  a: PartnerRankingItemDto,
+  b: PartnerRankingItemDto,
+): number {
+  switch (sort) {
+    case PartnerRankingSort.GROSS:
+      return compareBigintDesc(
+        (BigInt(a.charge.amount) + BigInt(a.redeem.amount)).toString(),
+        (BigInt(b.charge.amount) + BigInt(b.redeem.amount)).toString(),
+      );
+    case PartnerRankingSort.FAILURE_RATE:
+      return compareNullableNumberDesc(failureRateBps(a), failureRateBps(b));
+    case PartnerRankingSort.DISCOUNT:
+      return compareBigintDesc(a.promotionDiscount, b.promotionDiscount);
+    case PartnerRankingSort.FEE:
+      return compareBigintDesc(a.fee, b.fee);
+  }
+}
+
+function failureRateBps(item: PartnerRankingItemDto): number | null {
+  return item.completionRateBps === null
+    ? null
+    : Number(BPS_SCALE) - item.completionRateBps;
+}
+
+function groupBy<T>(rows: T[], keyOf: (row: T) => string): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const row of rows) {
+    const key = keyOf(row);
+    const group = groups.get(key);
+    if (group) {
+      group.push(row);
+    } else {
+      groups.set(key, [row]);
+    }
+  }
+  return groups;
+}
+
+/** 지금 적용 요율 + 계약·끝난 뒤 요율 (P6 한 칸, P4 `rates`) */
+function currentRate(
+  partnerPolicies: PolicySnapshot[],
+  target: ExchangeTarget,
+  now: Date,
+): PartnerRateDto | null {
+  const current = applicablePolicyAt(partnerPolicies, target, now);
+  if (!current) {
+    return null;
+  }
+  const contract = contractPolicyAt(partnerPolicies, target, now);
+  const after = current.effectiveTo
+    ? applicablePolicyAt(partnerPolicies, target, current.effectiveTo)
+    : null;
+  return {
+    policyId: current.id,
+    rateBps: current.feeRateBps,
+    fixedFee: current.fixedFeeAmount,
+    limited: current.effectiveTo !== null,
+    effectiveTo: current.effectiveTo?.toISOString() ?? null,
+    contractRateBps: contract?.feeRateBps ?? null,
+    afterRateBps: after?.feeRateBps ?? null,
+  };
 }
 
 function isExchangeType(value: string): value is ExchangeType {

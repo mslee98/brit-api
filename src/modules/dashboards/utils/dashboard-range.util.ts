@@ -5,7 +5,9 @@ import {
   previousKstRange,
   toKstDateString,
   type KstPeriod,
+  type KstRange,
 } from '../../../common/utils/kst-range.util';
+import { DashboardBucket } from '../domain/enums/dashboard-bucket.enum';
 import { DashboardPeriod } from '../domain/enums/dashboard-period.enum';
 import { DashboardDomainException } from '../exceptions/dashboard.exceptions';
 
@@ -83,4 +85,51 @@ export function resolveDashboardRange(
       previousRange: { from: previous.fromDate, to: previous.toDate },
     },
   };
+}
+
+/** 버킷 단위별 최대 칸 수 (p0-admin-dashboard.md §2.3) */
+const MAX_BUCKETS: Record<DashboardBucket, number> = {
+  DAY: 92,
+  WEEK: 104,
+  MONTH: 60,
+};
+
+export type ResolvedDashboardBuckets = {
+  window: DashboardWindow;
+  /** 각 버킷 첫 날 (KST `YYYY-MM-DD`), 오래된 순 */
+  keys: string[];
+};
+
+/**
+ * bucket·from·to(KST, 양끝 포함) → 조회 구간과 버킷 키. from·to를 포함하는 버킷 전체를 덮는다.
+ * 미래 `to`·`from > to`·형식 오류 → DASHBOARD_INVALID_PERIOD, 칸 수 초과 → DASHBOARD_RANGE_TOO_LARGE.
+ */
+export function resolveDashboardBuckets(
+  bucket: DashboardBucket,
+  from: string,
+  to: string,
+  now: Date,
+): ResolvedDashboardBuckets {
+  const period = bucket as KstPeriod;
+  const first = kstPeriodRange(period, from);
+  const last = kstPeriodRange(period, to);
+  if (!first || !last || from > to || to > toKstDateString(now)) {
+    throw DashboardDomainException.invalidPeriod();
+  }
+
+  const keys: string[] = [];
+  let cursor: KstRange = first;
+  while (cursor.start < last.end) {
+    keys.push(cursor.fromDate);
+    if (keys.length > MAX_BUCKETS[bucket]) {
+      throw DashboardDomainException.rangeTooLarge();
+    }
+    cursor = kstPeriodRange(period, toKstDateString(cursor.end)) as KstRange;
+  }
+  return { window: { start: first.start, end: last.end }, keys };
+}
+
+/** 시각 → 그 시각이 속한 버킷 키 (KST 첫 날) */
+export function dashboardBucketKey(bucket: DashboardBucket, at: Date): string {
+  return (kstPeriodRange(bucket, toKstDateString(at)) as KstRange).fromDate;
 }

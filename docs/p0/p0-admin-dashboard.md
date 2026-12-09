@@ -1,6 +1,6 @@
 # P0 Admin — 대시보드 API (회원 · 업체)
 
-> **문서 상태:** 계약 v0.3 · 2026-12-09 · **구현 중** — ✅ `buy_orders.expired_at` · ✅ KST 경계 유틸 + P8 KST 전환 · ✅ P1 `partners/summary` · ✅ P5 `integrity` · ✅ P6 `rates` · 나머지 예정 (§7)
+> **문서 상태:** 계약 v0.5 · 2026-12-09 · **구현 중** — ✅ `buy_orders.expired_at` · ✅ KST 경계 유틸 + P8 KST 전환 · ✅ 업체 대시보드 P1~P7 전부 · 회원 대시보드 M1~M6 예정 (§7)
 > **범위:** 어드민 홈의 **회원 대시보드**(P2P 거래)와 **업체 대시보드**(CHARGE/REDEEM · 수수료 수익) 조회 API. 읽기만 한다 — 상태를 바꾸는 엔드포인트 없음.
 > **설계 원본:** `brit-admin/docs/admin-home-dashboard-design.md` v0.6 (데이터 정의 §1 · 결정 §4). 지표의 **뜻**은 그 문서, **경로·응답·계산 SQL 기준**은 이 문서가 SoT다.
 > **폴더(예정):** `src/modules/dashboards/` — 컨트롤러 2개(`admin-member-dashboard`, `admin-partner-dashboard`) + 서비스 2개. **타 모듈 Repository를 주입하지 않는다.** 여러 도메인을 가로지르는 읽기 집계라 `transactions/transaction-history.service.ts`와 같이 `@InjectDataSource()` + 읽기 전용 SQL만 쓴다. 순수 함수는 import해 재사용한다(`partners/utils/partner-fee-policy-select.util.ts` `selectApplicableFeePolicy`, `partners/utils/partner-fee.util.ts` `calculateTotalFee`).
@@ -327,11 +327,19 @@
   "items": [ { "partnerId": "…", "partnerName": "에이샵", "accrued": "41200", "count": 330, "oldestAccruedAt": "2026-11-30T03:00:00.000Z", "settledTotal": "520000", "settlementCycle": "WEEKLY" } ] }
 ```
 
-`settlementCycle`: 그 업체 지금 적용 정책(충전 기준, 없으면 환전)의 값. 정책 없으면 `null`.
+`settlementCycle`: 그 업체 지금 적용 정책(충전 기준, 없으면 환전)의 값. 정책 없으면 `null`. `ACCRUED`·`SETTLED` 발생 행이 하나도 없는 업체는 목록에 없다.
 
 ### 4.4 P3 `series`
 
-버킷마다 `feeCharge` · `feeRedeem` · `promotionDiscount` · `grossCharge` · `grossRedeem` · `countCharge` · `countRedeem`. 수수료는 `accrued_at`, 원금·건수는 전환 `completed_at` 기준.
+버킷마다 `feeCharge` · `feeRedeem` · `promotionDiscount` · `grossCharge` · `grossRedeem` · `countCharge` · `countRedeem`. 수수료는 `accrued_at`(VOID 제외), 원금·건수는 전환 `completed_at` 기준.
+
+```json
+{ "bucket": "DAY", "from": "2026-12-07", "to": "2026-12-09", "timezone": "Asia/Seoul", "asOf": "…", "partnerId": null,
+  "items": [ { "key": "2026-12-08", "feeCharge": "30", "feeRedeem": "0", "promotionDiscount": "30", "grossCharge": "10000", "grossRedeem": "0", "countCharge": 1, "countRedeem": 0 } ] }
+```
+
+- `key` = 버킷 첫 날(KST). `from`·`to`를 포함하는 버킷 전체를 덮고, 빈 버킷도 0으로 채운다 (§2.3 칸 수 상한).
+- `partnerId`를 주면 그 업체만.
 
 ### 4.5 P4 `ranking`
 
@@ -339,7 +347,10 @@
 |---|---|
 | `sort` | `FEE`(기본) · `GROSS` · `FAILURE_RATE` · `DISCOUNT` |
 
-행(업체마다): `partnerId` · `name` · `status` · `rates`(P6 한 줄과 같음) · `charge`/`redeem` `{ count, amount }` · `fee` · `effectiveRateBps` · `promotionDiscount` · `feeShareBps`(전체 수수료 대비) · `completionRateBps`(완료 / (완료+실패)) · `reconciliationRequired` · `creditUsageBps`(음수 잔액 / 한도). 기간 내 전환·수수료가 하나도 없는 `ACTIVE` 업체도 0으로 포함한다. 마지막에 `total` 행 (합계·가중 평균).
+행(업체마다): `partnerId` · `partnerName` · `partnerStatus` · `rates { CHARGE, REDEEM }`(P6 한 칸과 같음) · `charge`/`redeem` `{ count, amount }` · `fee` · `effectiveRateBps` · `promotionDiscount` · `failedCount` · `feeShareBps`(전체 수수료 대비) · `completionRateBps`(완료 / (완료+실패)) · `reconciliationRequired { count, amount }`(지금 기준) · `creditUsageBps`(음수 잔액 / 마이너스 한도, 잔액 0 이상이면 0, 한도 0이면 `null`). 기간 내 전환·수수료가 하나도 없는 `ACTIVE` 업체도 0으로 포함하고, 그 밖의 상태는 실적이 있을 때만 넣는다. 응답 `total`은 같은 수치의 합계 행 (실효 요율·완료율은 가중).
+
+- 정렬은 내림차순, 같으면 업체 이름 순. `FAILURE_RATE`는 `10000 − completionRateBps`, 분모 0(`null`)은 맨 뒤.
+- 비율은 분모가 0이면 `null`.
 
 ### 4.6 P5 `integrity` (지금 기준)
 
@@ -371,7 +382,7 @@ P6 — `ACTIVE`·`SUSPENDED` 업체마다 대상 `CHARGE`·`REDEEM` 각각:
 - 지금 적용 = `selectApplicableFeePolicy(partnerId, target, now)`. 없으면 그 대상 `null` (P5 `NO_POLICY_NOW`).
 - `contractRateBps` = §4.1 규칙의 지금 계약 정책. `afterRateBps` = 기간 한정이면 `effective_to` 시각의 적용 정책 요율, 없으면 `null`.
 
-P7 — 기간과 겹치는 기간 한정 정책(활성 + `effective_to` 있음) 목록: `policyId` · `partnerId` · `partnerName` · `target` · `rateBps` · `contractRateBps` · `effectiveFrom` · `effectiveTo` · `remainingDays`(끝났으면 0) · `reason`(정책 생성 감사 로그의 사유, 없으면 `null`) · `cost`(그 정책 발생 건의 §4.1 할인 합, 기간 내) · `unknownCount` · `effect`(**참고**: 정책 기간 원금·건수 vs 직전 같은 길이 기간 — 같은 업체·대상).
+P7 — 기간과 겹치는 기간 한정 정책(활성 + `effective_to` 있음) 목록, 끝나는 순: `policyId` · `partnerId` · `partnerName` · `target` · `rateBps` · `contractRates`(정책 **시작 시각**의 대상별 계약 요율 `{ CHARGE?, REDEEM? }` — `ALL` 정책은 두 대상, 계약 없으면 `null`) · `effectiveFrom` · `effectiveTo` · `remainingDays`(올림, 끝났으면 0) · `reason`(정책 생성 감사 로그 `CREATE_PARTNER_FEE_POLICY`의 사유, 없으면 `null`) · `fee`(그 정책 발생 수수료, 기간 내) · `cost`(그 정책 발생 건의 §4.1 할인 합, 기간 내) · `unknownCount` · `effect { during, before }`(**참고**: 정책 시작 ~ min(끝, 지금) 완료 원금·건수 vs 바로 앞 같은 길이 기간 — 같은 업체·대상. 인과가 아니다).
 
 ### 4.8 P8 업체 하나 (`GET /admin/partners/:partnerId/dashboard`, 기존)
 
@@ -409,7 +420,7 @@ v2: p95 > 1초면 `daily_member_stats` · `daily_partner_stats`(KST 날짜 × �
 ## 7. 구현 순서
 
 1. ✅ `kst-range` 유틸 + 테스트 → P8 KST 전환 (응답에 `timezone`·`todayDate` 추가, 업체 포털과 함께)
-2. 업체: ✅ P1 (`dashboards/partner-dashboard.service.ts`, 통합 테스트 `d1-partner-dashboard-summary`) → ✅ P5 · P6 (정책 타임라인 `utils/fee-policy-timeline.util.ts`, 통합 테스트 `d2-partner-dashboard-integrity-rates`) → P4 → P2 → P3 → P7 (수익·감시 먼저)
+2. 업체: ✅ P1 (`dashboards/partner-dashboard.service.ts`, 통합 테스트 `d1-partner-dashboard-summary`) → ✅ P5 · P6 (정책 타임라인 `utils/fee-policy-timeline.util.ts`, 통합 테스트 `d2-partner-dashboard-integrity-rates`) → ✅ P4 → ✅ P2 → ✅ P3 → ✅ P7 (통합 테스트 `d3-partner-dashboard-ranking-series`)
 3. 회원: M1 → M2 → M4 → M5 → M3 → M6
 4. brit-admin: 설계 §3 화면 (업체 → 회원), mock 모드 동시 작성
 
@@ -417,6 +428,7 @@ v2: p95 > 1초면 `daily_member_stats` · `daily_partner_stats`(KST 날짜 × �
 
 | 날짜 | 내용 |
 |---|---|
+| 2026-12-09 | v0.5 — P4·P2·P3·P7 구현. P4 행 이름을 P6와 맞춤(`partnerName`·`partnerStatus`), `failedCount`·`reconciliationRequired { count, amount }` 명시. P7 `contractRateBps` → 대상별 `contractRates`(`ALL` 정책은 두 대상), `fee` 추가. P3 응답 모양 확정 |
 | 2026-12-09 | v0.4 — P5·P6 구현. `SHADOWED_POLICY`를 기간 한정 '전체' 정책만으로 좁힘(계약끼리는 정상 구성). 정책 선택에 '늦게 만든 것' 동률 규칙 반영(P1 계약 조회 포함) |
 | 2026-12-09 | v0.3 — 구현 반영: `expired_at`, KST 유틸·P8 전환, P1. `ALL`의 `from`은 null로 확정. P1 응답 이름 확정(`completedCount`·`completedAmount`·`failedCount`, `avgFeePerExchange`는 건이 없으면 null) |
 | 2026-12-09 | v0.2 — `buy_orders.expired_at` 추가로 만료 건수를 근사 대신 정확히 센다. 서버 캐시 제거(v1), 집계는 `DataSource` 읽기 전용 SQL · `calculateTotalFee` 재사용 |

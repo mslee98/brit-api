@@ -26,10 +26,10 @@ function newestFirst(a: PolicySnapshot, b: PolicySnapshot): number {
   );
 }
 
-function pickByTarget(
-  candidates: PolicySnapshot[],
+function pickByTarget<T extends PolicySnapshot>(
+  candidates: T[],
   target: ExchangeTarget,
-): PolicySnapshot | null {
+): T | null {
   const sorted = [...candidates].sort(newestFirst);
   return (
     sorted.find((p) => p.feeTarget === target) ??
@@ -53,11 +53,11 @@ export function targetsOf(policy: PolicySnapshot): ExchangeTarget[] {
 }
 
 /** 시각 `at`에 `target` 전환에 적용되는 정책 (서버 실행 규칙과 같음) */
-export function applicablePolicyAt(
-  policies: PolicySnapshot[],
+export function applicablePolicyAt<T extends PolicySnapshot>(
+  policies: T[],
   target: ExchangeTarget,
   at: Date,
-): PolicySnapshot | null {
+): T | null {
   return pickByTarget(
     policies.filter(
       (p) =>

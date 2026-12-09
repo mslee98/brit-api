@@ -14,9 +14,18 @@ import { AdminAccessService } from '../admins/admin-access.service';
 import { ActiveAdminGuard } from '../admins/guards/active-admin.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { UserRole } from '../users/domain/enums/user-role.enum';
-import { PartnerDashboardSummaryQueryDto } from './dto/dashboard-query.dto';
+import {
+  DashboardPeriodQueryDto,
+  DashboardSeriesQueryDto,
+  PartnerDashboardRankingQueryDto,
+  PartnerDashboardSummaryQueryDto,
+} from './dto/dashboard-query.dto';
 import { PartnerDashboardIntegrityResponseDto } from './dto/partner-dashboard-integrity-response.dto';
+import { PartnerDashboardLimitedPoliciesResponseDto } from './dto/partner-dashboard-limited-policies-response.dto';
+import { PartnerDashboardRankingResponseDto } from './dto/partner-dashboard-ranking-response.dto';
 import { PartnerDashboardRatesResponseDto } from './dto/partner-dashboard-rates-response.dto';
+import { PartnerDashboardReceivablesResponseDto } from './dto/partner-dashboard-receivables-response.dto';
+import { PartnerDashboardSeriesResponseDto } from './dto/partner-dashboard-series-response.dto';
 import { PartnerDashboardSummaryResponseDto } from './dto/partner-dashboard-summary-response.dto';
 import { PartnerDashboardService } from './partner-dashboard.service';
 
@@ -68,5 +77,56 @@ export class AdminPartnerDashboardController {
   ): Promise<PartnerDashboardRatesResponseDto> {
     await this.adminAccessService.assertIsLeaderOrSysAdmin(user);
     return this.partnerDashboardService.getRates();
+  }
+
+  @Get('receivables')
+  @ApiOperation({
+    summary: '업체 대시보드 — 받을 돈(미정산), 지금 기준 (리더/SYS_ADMIN)',
+  })
+  @ApiOkResponse({ type: PartnerDashboardReceivablesResponseDto })
+  async getReceivables(
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<PartnerDashboardReceivablesResponseDto> {
+    await this.adminAccessService.assertIsLeaderOrSysAdmin(user);
+    return this.partnerDashboardService.getReceivables();
+  }
+
+  @Get('series')
+  @ApiOperation({
+    summary: '업체 대시보드 — 수수료·원금 추이 (리더/SYS_ADMIN)',
+  })
+  @ApiOkResponse({ type: PartnerDashboardSeriesResponseDto })
+  async getSeries(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query() query: DashboardSeriesQueryDto,
+  ): Promise<PartnerDashboardSeriesResponseDto> {
+    await this.adminAccessService.assertIsLeaderOrSysAdmin(user);
+    return this.partnerDashboardService.getSeries(query);
+  }
+
+  @Get('ranking')
+  @ApiOperation({
+    summary: '업체 대시보드 — 업체별 순위·합계 (리더/SYS_ADMIN)',
+  })
+  @ApiOkResponse({ type: PartnerDashboardRankingResponseDto })
+  async getRanking(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query() query: PartnerDashboardRankingQueryDto,
+  ): Promise<PartnerDashboardRankingResponseDto> {
+    await this.adminAccessService.assertIsLeaderOrSysAdmin(user);
+    return this.partnerDashboardService.getRanking(query);
+  }
+
+  @Get('limited-policies')
+  @ApiOperation({
+    summary: '업체 대시보드 — 기간 한정 요율의 비용·참고 효과 (리더/SYS_ADMIN)',
+  })
+  @ApiOkResponse({ type: PartnerDashboardLimitedPoliciesResponseDto })
+  async getLimitedPolicies(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query() query: DashboardPeriodQueryDto,
+  ): Promise<PartnerDashboardLimitedPoliciesResponseDto> {
+    await this.adminAccessService.assertIsLeaderOrSysAdmin(user);
+    return this.partnerDashboardService.getLimitedPolicies(query);
   }
 }

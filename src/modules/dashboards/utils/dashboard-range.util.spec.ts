@@ -1,7 +1,12 @@
 import { BadRequestException } from '@nestjs/common';
 
 import { DashboardPeriod } from '../domain/enums/dashboard-period.enum';
-import { resolveDashboardRange } from './dashboard-range.util';
+import { DashboardBucket } from '../domain/enums/dashboard-bucket.enum';
+import {
+  dashboardBucketKey,
+  resolveDashboardBuckets,
+  resolveDashboardRange,
+} from './dashboard-range.util';
 
 describe('resolveDashboardRange', () => {
   // 2026-12-09 14:00 KST
@@ -63,5 +68,79 @@ describe('resolveDashboardRange', () => {
     expect((thrown as BadRequestException).getResponse()).toMatchObject({
       code: 'DASHBOARD_INVALID_PERIOD',
     });
+  });
+});
+
+describe('resolveDashboardBuckets', () => {
+  const now = new Date('2026-12-09T05:00:00.000Z');
+
+  it('WEEK: from·to를 포함하는 주 전체를 월요일 키로 덮는다', () => {
+    const resolved = resolveDashboardBuckets(
+      DashboardBucket.WEEK,
+      '2026-11-25',
+      '2026-12-09',
+      now,
+    );
+    expect(resolved.keys).toEqual(['2026-11-23', '2026-11-30', '2026-12-07']);
+    expect(resolved.window.start.toISOString()).toBe(
+      '2026-11-22T15:00:00.000Z',
+    );
+    expect(resolved.window.end.toISOString()).toBe('2026-12-13T15:00:00.000Z');
+  });
+
+  it('MONTH 키는 달 첫 날, 시각 → 버킷 키', () => {
+    const resolved = resolveDashboardBuckets(
+      DashboardBucket.MONTH,
+      '2026-10-15',
+      '2026-12-01',
+      now,
+    );
+    expect(resolved.keys).toEqual(['2026-10-01', '2026-11-01', '2026-12-01']);
+    // 2026-11-30 23:30 KST
+    expect(
+      dashboardBucketKey(
+        DashboardBucket.MONTH,
+        new Date('2026-11-30T14:30:00.000Z'),
+      ),
+    ).toBe('2026-11-01');
+  });
+
+  it('DAY 93칸 → DASHBOARD_RANGE_TOO_LARGE · from > to → DASHBOARD_INVALID_PERIOD', () => {
+    const codeOf = (fn: () => unknown) => {
+      try {
+        fn();
+      } catch (error) {
+        return (error as BadRequestException).getResponse();
+      }
+      return null;
+    };
+    expect(
+      codeOf(() =>
+        resolveDashboardBuckets(
+          DashboardBucket.DAY,
+          '2026-09-08',
+          '2026-12-09',
+          now,
+        ),
+      ),
+    ).toMatchObject({ code: 'DASHBOARD_RANGE_TOO_LARGE' });
+    expect(
+      resolveDashboardBuckets(
+        DashboardBucket.DAY,
+        '2026-09-09',
+        '2026-12-09',
+        now,
+      ).keys,
+    ).toHaveLength(92);
+    expect(
+      codeOf(() =>
+        resolveDashboardBuckets(
+          DashboardBucket.DAY,
+          '2026-12-09',
+          '2026-12-01',
+          now,
+        ),
+      ),
+    ).toMatchObject({ code: 'DASHBOARD_INVALID_PERIOD' });
   });
 });
