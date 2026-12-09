@@ -36,6 +36,7 @@ npm run migration:generate / migration:run
 | 거래내역 | `docs/p0/p0-transactions.md` |
 | 머니 플로우 하드닝 | `docs/p0/security-money-flow-hardening.md` |
 | 업체·Client·CHARGE/REDEEM 게이트 | `docs/p0/p0-partner-admin-onboarding.md` · front `docs/domains/merchant.md` |
+| 어드민 대시보드 (회원·업체 집계) | `docs/p0/p0-admin-dashboard.md` (계약 초안, 구현 전) |
 | 고객센터 | front `docs/domains/support.md` |
 
 ERD: `brit_erd_v4_mvp_45_tables.md`. 문서에 없는 계층(use-case, StateService, Repository 래퍼)을 만들지 않는다.

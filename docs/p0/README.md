@@ -19,6 +19,7 @@ P0-1 ~ P0-6까지 **실제로 들어간 코드**를 이후 작업에서 참조�
 | 거래내역 | [p0-transactions.md](./p0-transactions.md) | P2P·Brit 구매·업체 전환·조정 통합 목록, 월 요약 |
 | 머니 하드닝 | [security-money-flow-hardening.md](./security-money-flow-hardening.md) | 매칭·거래·연결·충전·환전 위험 블록 (B1…) |
 | Partner 온보딩 | [p0-partner-admin-onboarding.md](./p0-partner-admin-onboarding.md) | 업체·Client · **§6 Production CHARGE/REDEEM 게이트** (`PARTNER_PRODUCTION_*`) |
+| Admin 대시보드 (계약 초안) | [p0-admin-dashboard.md](./p0-admin-dashboard.md) | 회원·업체 대시보드 조회 API, KST 기간, 계약 대비 프로모션 할인 — **구현 전** |
 
 P0-5b M1~M7(백엔드·Front·Push) 완료. 알림 Inbox·Push는 [p0-notifications.md](./p0-notifications.md). P0-7 M3 Socket·M4 철회/매크로/증빙까지 완료.
 
