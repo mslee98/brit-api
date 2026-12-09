@@ -1,0 +1,39 @@
+import { Controller, Get, Query, UseGuards } from '@nestjs/common';
+import {
+  ApiBearerAuth,
+  ApiOkResponse,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
+
+import { Roles } from '../../common/decorators/roles.decorator';
+import { RolesGuard } from '../../common/guards/roles.guard';
+import { ActiveAdminGuard } from '../admins/guards/active-admin.guard';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { UserRole } from '../users/domain/enums/user-role.enum';
+import { DashboardPeriodQueryDto } from './dto/dashboard-query.dto';
+import { MemberDashboardSummaryResponseDto } from './dto/member-dashboard-summary-response.dto';
+import { MemberDashboardService } from './member-dashboard.service';
+
+/** 회원 대시보드 — 활성 관리자 전원 (D-1: 업체 대시보드만 리더·SYS_ADMIN) */
+@ApiTags('admin-dashboards')
+@ApiBearerAuth()
+@UseGuards(JwtAuthGuard, RolesGuard, ActiveAdminGuard)
+@Roles(UserRole.ADMIN, UserRole.SYS_ADMIN)
+@Controller('admin/dashboards/members')
+export class AdminMemberDashboardController {
+  constructor(
+    private readonly memberDashboardService: MemberDashboardService,
+  ) {}
+
+  @Get('summary')
+  @ApiOperation({
+    summary: '회원 대시보드 — 이용 규모·실패·분쟁·회원 흐름',
+  })
+  @ApiOkResponse({ type: MemberDashboardSummaryResponseDto })
+  getSummary(
+    @Query() query: DashboardPeriodQueryDto,
+  ): Promise<MemberDashboardSummaryResponseDto> {
+    return this.memberDashboardService.getSummary(query);
+  }
+}

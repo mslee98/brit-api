@@ -1,3 +1,4 @@
+import { BPS_SCALE, ratioBps } from './ratio.util';
 import { PartnerRankingSort } from '../domain/enums/partner-ranking-sort.enum';
 import type {
   PartnerRankingFiguresDto,
@@ -9,8 +10,6 @@ import {
 } from './fee-policy-timeline.util';
 
 /** P4 순위 계산 — 업체 한 줄·합계 행 누적, 비율(bps), 정렬 (p0-admin-dashboard.md §4.5) */
-
-const BPS_SCALE = 10000n;
 
 export type RankingAccumulator = {
   fee: bigint;
@@ -78,16 +77,6 @@ export function toRankingFigures(
       amount: value.reconciliationAmount.toString(),
     },
   };
-}
-
-/** 분자/분모 bps, 분모 0이면 null */
-export function ratioBps(
-  numerator: bigint,
-  denominator: bigint,
-): number | null {
-  return denominator === 0n
-    ? null
-    : Number((numerator * BPS_SCALE) / denominator);
 }
 
 /** 음수 잔액 / 마이너스 한도. 한도 0이면 null, 잔액이 0 이상이면 0 */

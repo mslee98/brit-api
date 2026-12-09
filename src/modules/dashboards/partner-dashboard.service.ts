@@ -56,13 +56,13 @@ import {
   type PolicySnapshot,
 } from './utils/fee-policy-timeline.util';
 import { groupBy } from './utils/group-by.util';
+import { ratioBps } from './utils/ratio.util';
 import {
   addRankingAccumulator,
   compareBigintDesc,
   compareRanking,
   creditUsageBps,
   emptyRankingAccumulator,
-  ratioBps,
   toRankingFigures,
   type RankingAccumulator,
 } from './utils/partner-ranking.util';

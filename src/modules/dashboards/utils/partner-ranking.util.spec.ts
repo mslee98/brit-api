@@ -6,9 +6,9 @@ import {
   compareRanking,
   creditUsageBps,
   emptyRankingAccumulator,
-  ratioBps,
   toRankingFigures,
 } from './partner-ranking.util';
+import { ratioBps } from './ratio.util';
 
 function item(
   overrides: Partial<PartnerRankingItemDto>,

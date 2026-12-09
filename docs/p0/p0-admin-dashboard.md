@@ -1,6 +1,6 @@
 # P0 Admin — 대시보드 API (회원 · 업체)
 
-> **문서 상태:** 계약 v0.5 · 2026-12-09 · **구현 중** — ✅ `buy_orders.expired_at` · ✅ KST 경계 유틸 + P8 KST 전환 · ✅ 업체 대시보드 P1~P7 전부 · 회원 대시보드 M1~M6 예정 (§7)
+> **문서 상태:** 계약 v0.5 · 2026-12-09 · **구현 중** — ✅ `buy_orders.expired_at` · ✅ KST 경계 유틸 + P8 KST 전환 · ✅ 업체 대시보드 P1~P7 전부 · ✅ 회원 M1 · M2~M6 예정 (§7)
 > **범위:** 어드민 홈의 **회원 대시보드**(P2P 거래)와 **업체 대시보드**(CHARGE/REDEEM · 수수료 수익) 조회 API. 읽기만 한다 — 상태를 바꾸는 엔드포인트 없음.
 > **설계 원본:** `brit-admin/docs/admin-home-dashboard-design.md` v0.6 (데이터 정의 §1 · 결정 §4). 지표의 **뜻**은 그 문서, **경로·응답·계산 SQL 기준**은 이 문서가 SoT다.
 > **폴더(예정):** `src/modules/dashboards/` — 컨트롤러 2개(`admin-member-dashboard`, `admin-partner-dashboard`) + 서비스 2개. **타 모듈 Repository를 주입하지 않는다.** 여러 도메인을 가로지르는 읽기 집계라 `transactions/transaction-history.service.ts`와 같이 `@InjectDataSource()` + 읽기 전용 SQL만 쓴다. 순수 함수는 import해 재사용한다(`partners/utils/partner-fee-policy-select.util.ts` `selectApplicableFeePolicy`, `partners/utils/partner-fee.util.ts` `calculateTotalFee`).
@@ -421,13 +421,14 @@ v2: p95 > 1초면 `daily_member_stats` · `daily_partner_stats`(KST 날짜 × �
 
 1. ✅ `kst-range` 유틸 + 테스트 → P8 KST 전환 (응답에 `timezone`·`todayDate` 추가, 업체 포털과 함께)
 2. 업체: ✅ P1 (`dashboards/partner-dashboard.service.ts`, 통합 테스트 `d1-partner-dashboard-summary`) → ✅ P5 · P6 (정책 타임라인 `utils/fee-policy-timeline.util.ts`, 통합 테스트 `d2-partner-dashboard-integrity-rates`) → ✅ P4 → ✅ P2 → ✅ P3 → ✅ P7 (통합 테스트 `d3-partner-dashboard-ranking-series`)
-3. 회원: M1 → M2 → M4 → M5 → M3 → M6
+3. 회원: ✅ M1 (`dashboards/member-dashboard.service.ts`, 통합 테스트 `d4-member-dashboard-summary`) → M2 → M4 → M5 → M3 → M6
 4. brit-admin: 설계 §3 화면 (업체 → 회원), mock 모드 동시 작성
 
 ## 8. 변경 이력
 
 | 날짜 | 내용 |
 |---|---|
+| 2026-12-09 | v0.5.1 — M1 구현. 회원 대시보드는 활성 관리자 전원(리더 제한 없음, D-1). 비율 계산 `utils/ratio.util.ts` 공용화 |
 | 2026-12-09 | v0.5 — P4·P2·P3·P7 구현. P4 행 이름을 P6와 맞춤(`partnerName`·`partnerStatus`), `failedCount`·`reconciliationRequired { count, amount }` 명시. P7 `contractRateBps` → 대상별 `contractRates`(`ALL` 정책은 두 대상), `fee` 추가. P3 응답 모양 확정 |
 | 2026-12-09 | v0.4 — P5·P6 구현. `SHADOWED_POLICY`를 기간 한정 '전체' 정책만으로 좁힘(계약끼리는 정상 구성). 정책 선택에 '늦게 만든 것' 동률 규칙 반영(P1 계약 조회 포함) |
 | 2026-12-09 | v0.3 — 구현 반영: `expired_at`, KST 유틸·P8 전환, P1. `ALL`의 `from`은 null로 확정. P1 응답 이름 확정(`completedCount`·`completedAmount`·`failedCount`, `avgFeePerExchange`는 건이 없으면 null) |

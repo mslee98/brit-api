@@ -2,7 +2,9 @@ import { Module } from '@nestjs/common';
 
 import { AdminsModule } from '../admins/admins.module';
 import { AuthGuardsModule } from '../auth/auth-guards.module';
+import { AdminMemberDashboardController } from './admin-member-dashboard.controller';
 import { AdminPartnerDashboardController } from './admin-partner-dashboard.controller';
+import { MemberDashboardService } from './member-dashboard.service';
 import { PartnerDashboardService } from './partner-dashboard.service';
 
 /**
@@ -11,7 +13,10 @@ import { PartnerDashboardService } from './partner-dashboard.service';
  */
 @Module({
   imports: [AuthGuardsModule, AdminsModule],
-  controllers: [AdminPartnerDashboardController],
-  providers: [PartnerDashboardService],
+  controllers: [
+    AdminMemberDashboardController,
+    AdminPartnerDashboardController,
+  ],
+  providers: [MemberDashboardService, PartnerDashboardService],
 })
 export class DashboardsModule {}
