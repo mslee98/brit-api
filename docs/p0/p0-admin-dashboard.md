@@ -1,6 +1,6 @@
 # P0 Admin — 대시보드 API (회원 · 업체)
 
-> **문서 상태:** 계약 v0.5 · 2026-12-09 · **구현 중** — ✅ `buy_orders.expired_at` · ✅ KST 경계 유틸 + P8 KST 전환 · ✅ 업체 대시보드 P1~P7 전부 · ✅ 회원 M1 · M2 · M3~M6 예정 (§7)
+> **문서 상태:** 계약 v0.6 · 2026-12-09 · **구현 중** — ✅ `buy_orders.expired_at` · ✅ KST 경계 유틸 + P8 KST 전환 · ✅ 업체 대시보드 P1~P7 전부 · ✅ 회원 M1 · M2 · M4 · M3·M5·M6 예정 (§7)
 > **범위:** 어드민 홈의 **회원 대시보드**(P2P 거래)와 **업체 대시보드**(CHARGE/REDEEM · 수수료 수익) 조회 API. 읽기만 한다 — 상태를 바꾸는 엔드포인트 없음.
 > **설계 원본:** `brit-admin/docs/admin-home-dashboard-design.md` v0.6 (데이터 정의 §1 · 결정 §4). 지표의 **뜻**은 그 문서, **경로·응답·계산 SQL 기준**은 이 문서가 SoT다.
 > **폴더(예정):** `src/modules/dashboards/` — 컨트롤러 2개(`admin-member-dashboard`, `admin-partner-dashboard`) + 서비스 2개. **타 모듈 Repository를 주입하지 않는다.** 여러 도메인을 가로지르는 읽기 집계라 `transactions/transaction-history.service.ts`와 같이 `@InjectDataSource()` + 읽기 전용 SQL만 쓴다. 순수 함수는 import해 재사용한다(`partners/utils/partner-fee-policy-select.util.ts` `selectApplicableFeePolicy`, `partners/utils/partner-fee.util.ts` `calculateTotalFee`).
@@ -183,7 +183,12 @@
 
 ### 3.4 M4 `health`
 
-신호 (`signals[]`): `{ id, valueBps | valueSeconds, previous…, level, thresholdBps | thresholdSeconds, numerator, denominator }`. `numerator`·`denominator`는 툴팁용(설계 §3.5 '분모를 보여 준다'). 분모 0이면 `value: null`, `level: "OK"`.
+신호 (`signals[]`): `{ id, unit, value, previous, level, threshold, numerator, denominator }`.
+
+- `unit`: `BPS` · `SECONDS` · `COUNT`. `level`: `OK` · `WARNING` · `CRITICAL`.
+- `threshold`: `{ warning, critical }`, 각각 `{ min, max, maxRatioToPreviousBps }` 또는 `null`. 값이 `min` 미만·`max` 초과·직전의 `maxRatioToPreviousBps/10000`배 초과면 그 수준 (위험 먼저). 경계값은 통과.
+- `numerator`·`denominator`는 툴팁용 문자열(설계 §3.5 '분모를 보여 준다'). 분모 0·표본 없음이면 `value: null`, `level: "OK"`. 직전 분모 0이면 `previous: null`.
+- `TRANSFER_STUCK`은 지금 값이라 `previous: null`. M1 `paymentTimedOut`·`disputes`와 M2 `transferOver30m`와 같은 SQL을 쓴다.
 
 | `id` | 계산 | `WARNING` | `CRITICAL` |
 |---|---|---|---|
@@ -195,12 +200,13 @@
 | `TRADE_DURATION_MEDIAN` | 완료 거래 `completed_at - created_at` 중앙값 (`percentile_cont(0.5)`) | 직전 대비 +50% | — |
 | `TRANSFER_STUCK` | M2 `stuck.transferOver30m.count` (지금 값) | — | ≥ 1 |
 
-기준값은 서버 상수(`dashboard-thresholds.ts`)로 두고 응답에 함께 준다 (D-10 가정). 바뀌면 프론트 수정 없이 반영된다.
+기준값은 서버 상수(`dashboards/dashboard-thresholds.ts`)로 두고 응답에 함께 준다 (D-10 가정). 바뀌면 프론트 수정 없이 반영된다. `TRANSFER_STUCK` 위험은 `max: 0`(1건부터), 수요/공급 주의는 `min: 5000, max: 20000`.
 
 추가 필드:
 
-- `funnel`: 기간 내 생성된 구매 주문 코호트 기준 — `buyOrders` → `matched`(거래 요청 생성) → `tradeCreated` → `paymentReported`(`buyer_reported_paid_at` 있음) → `completed`. 각 단계 건수만 주고 전환율은 프론트.
-- `stageMedians`: 완료 거래의 `createdToReported` · `reportedToConfirmed` · `confirmedToCompleted` 중앙값 초 (`buyer_reported_paid_at`, `seller_confirmed_at`, `completed_at`).
+- `funnel`: 기간 내 생성된 구매 주문 코호트 기준 (지금 상태까지) — `buyOrders` → `matched`(거래 요청 **또는 거래**가 생김 — 요청 없이 거래가 된 경로에서도 단계가 줄지 않게) → `tradeCreated` → `paymentReported`(`buyer_reported_paid_at` 있음) → `completed`. 각 단계 건수만 주고 전환율은 프론트.
+- `stageMedians`: 기간 내 완료 거래의 `createdToReported` · `reportedToConfirmed` · `confirmedToCompleted` 중앙값 초 `{ value, previous }` (`buyer_reported_paid_at`, `seller_confirmed_at`, `completed_at`, 시각이 비면 그 단계 표본에서 뺀다).
+- `matchAttempts`: 참고용 매칭 시도 수(추천 제외) `{ value, previous }`.
 
 ### 3.5 M5 `breakdowns`
 
@@ -424,13 +430,14 @@ v2: p95 > 1초면 `daily_member_stats` · `daily_partner_stats`(KST 날짜 × �
 
 1. ✅ `kst-range` 유틸 + 테스트 → P8 KST 전환 (응답에 `timezone`·`todayDate` 추가, 업체 포털과 함께)
 2. 업체: ✅ P1 (`dashboards/partner-dashboard.service.ts`, 통합 테스트 `d1-partner-dashboard-summary`) → ✅ P5 · P6 (정책 타임라인 `utils/fee-policy-timeline.util.ts`, 통합 테스트 `d2-partner-dashboard-integrity-rates`) → ✅ P4 → ✅ P2 → ✅ P3 → ✅ P7 (통합 테스트 `d3-partner-dashboard-ranking-series`)
-3. 회원: ✅ M1 (`dashboards/member-dashboard.service.ts`, 통합 테스트 `d4-member-dashboard-summary`) → ✅ M2 (통합 테스트 `d5-member-dashboard-live`) → M4 → M5 → M3 → M6
+3. 회원: ✅ M1 (`dashboards/member-dashboard.service.ts`, 통합 테스트 `d4-member-dashboard-summary`) → ✅ M2 (통합 테스트 `d5-member-dashboard-live`) → ✅ M4 (`d6-member-dashboard-health`, 판정 `utils/dashboard-signal.util.ts`) → M5 → M3 → M6
 4. brit-admin: 설계 §3 화면 (업체 → 회원), mock 모드 동시 작성
 
 ## 8. 변경 이력
 
 | 날짜 | 내용 |
 |---|---|
+| 2026-12-09 | v0.6 — M4 구현. 신호 모양을 `unit`·`value`·`threshold { warning, critical }`(각 `min`·`max`·`maxRatioToPreviousBps`)로 확정, 퍼널 `matched`에 거래 직행 포함, `stageMedians`를 `{ value, previous }`로, `matchAttempts` 추가 |
 | 2026-12-09 | v0.5.2 — M2 구현. 30분 기준을 `asOf`에 묶고 관련 id 상한을 P5와 같은 상수로 |
 | 2026-12-09 | v0.5.1 — M1 구현. 회원 대시보드는 활성 관리자 전원(리더 제한 없음, D-1). 비율 계산 `utils/ratio.util.ts` 공용화 |
 | 2026-12-09 | v0.5 — P4·P2·P3·P7 구현. P4 행 이름을 P6와 맞춤(`partnerName`·`partnerStatus`), `failedCount`·`reconciliationRequired { count, amount }` 명시. P7 `contractRateBps` → 대상별 `contractRates`(`ALL` 정책은 두 대상), `fee` 추가. P3 응답 모양 확정 |

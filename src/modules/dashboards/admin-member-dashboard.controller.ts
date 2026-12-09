@@ -12,6 +12,7 @@ import { ActiveAdminGuard } from '../admins/guards/active-admin.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { UserRole } from '../users/domain/enums/user-role.enum';
 import { DashboardPeriodQueryDto } from './dto/dashboard-query.dto';
+import { MemberDashboardHealthResponseDto } from './dto/member-dashboard-health-response.dto';
 import { MemberDashboardLiveResponseDto } from './dto/member-dashboard-live-response.dto';
 import { MemberDashboardSummaryResponseDto } from './dto/member-dashboard-summary-response.dto';
 import { MemberDashboardService } from './member-dashboard.service';
@@ -45,5 +46,16 @@ export class AdminMemberDashboardController {
   @ApiOkResponse({ type: MemberDashboardLiveResponseDto })
   getLive(): Promise<MemberDashboardLiveResponseDto> {
     return this.memberDashboardService.getLive();
+  }
+
+  @Get('health')
+  @ApiOperation({
+    summary: '회원 대시보드 — 문제 신호·퍼널·단계별 시간',
+  })
+  @ApiOkResponse({ type: MemberDashboardHealthResponseDto })
+  getHealth(
+    @Query() query: DashboardPeriodQueryDto,
+  ): Promise<MemberDashboardHealthResponseDto> {
+    return this.memberDashboardService.getHealth(query);
   }
 }

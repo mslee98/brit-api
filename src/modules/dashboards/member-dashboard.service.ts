@@ -3,13 +3,21 @@ import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 
 import { MAX_REF_IDS } from './dashboard.constants';
+import { MEMBER_HEALTH_THRESHOLDS } from './dashboard-thresholds';
+import { DashboardSignalUnit } from './domain/enums/dashboard-signal-unit.enum';
+import { MemberHealthSignalId } from './domain/enums/member-health-signal-id.enum';
 import { DashboardPeriodQueryDto } from './dto/dashboard-query.dto';
+import {
+  MemberDashboardHealthResponseDto,
+  MemberHealthSignalDto,
+} from './dto/member-dashboard-health-response.dto';
 import { MemberDashboardLiveResponseDto } from './dto/member-dashboard-live-response.dto';
 import { MemberDashboardSummaryResponseDto } from './dto/member-dashboard-summary-response.dto';
 import {
   resolveDashboardRange,
   type DashboardWindow,
 } from './utils/dashboard-range.util';
+import { evaluateSignalLevel } from './utils/dashboard-signal.util';
 import { ratioBps } from './utils/ratio.util';
 
 /** Coin 이체가 이보다 오래 걸리면 멈춘 거래로 본다 (AD-R8) */
@@ -27,8 +35,18 @@ type MemberLiveRow = {
   payment_timeout: number;
   disputed: number;
   disputes_unassigned: number;
-  transfer_stuck_count: number;
-  transfer_stuck_ids: string[] | null;
+};
+
+/** 한 구간의 문제 신호 원재료 (M1 summary에 없는 것) */
+type MemberHealthRow = {
+  match_total: number;
+  match_success: number;
+  request_accepted: number;
+  request_decided: number;
+  duration_median: string | null;
+  created_to_reported: string | null;
+  reported_to_confirmed: string | null;
+  confirmed_to_completed: string | null;
 };
 
 /** 한 구간의 회원 대시보드 값. 금액은 ::text로 받은 문자열 */
@@ -213,15 +231,9 @@ export class MemberDashboardService {
 
   /** M2 — 지금 상태. 30분 경계는 인자로 넘겨 now()에 묶지 않는다 */
   async getLive(now = new Date()): Promise<MemberDashboardLiveResponseDto> {
-    const stuckBefore = new Date(now.getTime() - TRANSFER_STUCK_MS);
-    const rows = await this.dataSource.query<MemberLiveRow[]>(
-      `
-      WITH stuck_transfer AS (
-        SELECT t.id, t.coin_transfer_started_at
-        FROM trades t
-        WHERE t.status::text = 'COIN_TRANSFERRING'
-          AND t.coin_transfer_started_at < $1
-      )
+    const [rows, transferStuck] = await Promise.all([
+      this.dataSource.query<MemberLiveRow[]>(
+        `
       SELECT
         (SELECT COUNT(*) FROM buy_orders b
           WHERE b.status::text IN ('MATCHING', 'REQUEST_PENDING'))::int AS matching_count,
@@ -244,13 +256,11 @@ export class MemberDashboardService {
         (SELECT COUNT(*) FROM trades t
           WHERE t.status::text = 'DISPUTED')::int AS disputed,
         (SELECT COUNT(*) FROM trade_disputes d
-          WHERE d.status::text = 'OPEN_UNASSIGNED')::int AS disputes_unassigned,
-        (SELECT COUNT(*) FROM stuck_transfer)::int AS transfer_stuck_count,
-        (SELECT (array_agg(st.id::text ORDER BY st.coin_transfer_started_at))[1:${MAX_REF_IDS}]
-          FROM stuck_transfer st) AS transfer_stuck_ids
+          WHERE d.status::text = 'OPEN_UNASSIGNED')::int AS disputes_unassigned
       `,
-      [stuckBefore],
-    );
+      ),
+      this.queryTransferStuck(now),
+    ]);
     const row = rows[0];
     return {
       asOf: now.toISOString(),
@@ -272,11 +282,245 @@ export class MemberDashboardService {
         paymentTimeout: Number(row.payment_timeout),
         disputed: Number(row.disputed),
         disputesUnassigned: Number(row.disputes_unassigned),
-        transferOver30m: {
-          count: Number(row.transfer_stuck_count),
-          tradeIds: row.transfer_stuck_ids ?? [],
-        },
+        transferOver30m: transferStuck,
       },
     };
   }
+
+  /** 지금 Coin 이체가 30분 넘게 끝나지 않은 거래 (M2 · M4 TRANSFER_STUCK) */
+  private async queryTransferStuck(
+    now: Date,
+  ): Promise<{ count: number; tradeIds: string[] }> {
+    const rows = await this.dataSource.query<
+      { count: number; trade_ids: string[] | null }[]
+    >(
+      `
+      SELECT COUNT(*)::int AS count,
+        (array_agg(t.id::text ORDER BY t.coin_transfer_started_at))[1:${MAX_REF_IDS}] AS trade_ids
+      FROM trades t
+      WHERE t.status::text = 'COIN_TRANSFERRING'
+        AND t.coin_transfer_started_at < $1
+      `,
+      [new Date(now.getTime() - TRANSFER_STUCK_MS)],
+    );
+    return {
+      count: Number(rows[0]?.count ?? 0),
+      tradeIds: rows[0]?.trade_ids ?? [],
+    };
+  }
+
+  /** M4 — 문제 신호 · 퍼널 · 단계별 시간 */
+  async getHealth(
+    query: DashboardPeriodQueryDto,
+    now = new Date(),
+  ): Promise<MemberDashboardHealthResponseDto> {
+    const resolved = resolveDashboardRange(query.period, query.date, now);
+    const [
+      summary,
+      previousSummary,
+      health,
+      previousHealth,
+      transferStuck,
+      funnel,
+    ] = await Promise.all([
+      this.querySummary(resolved.current),
+      resolved.previous
+        ? this.querySummary(resolved.previous)
+        : Promise.resolve(null),
+      this.queryHealth(resolved.current),
+      resolved.previous
+        ? this.queryHealth(resolved.previous)
+        : Promise.resolve(null),
+      this.queryTransferStuck(now),
+      this.queryFunnel(resolved.current),
+    ]);
+
+    /** 분자·분모 → bps 신호 */
+    const ratioSignal = (
+      id: MemberHealthSignalId,
+      pick: (s: MemberSummaryRow, h: MemberHealthRow) => [bigint, bigint],
+    ): MemberHealthSignalDto => {
+      const [numerator, denominator] = pick(summary, health);
+      const previousPair =
+        previousSummary && previousHealth
+          ? pick(previousSummary, previousHealth)
+          : null;
+      return toSignal(
+        id,
+        DashboardSignalUnit.BPS,
+        ratioBps(numerator, denominator),
+        previousPair ? ratioBps(previousPair[0], previousPair[1]) : null,
+        numerator.toString(),
+        denominator.toString(),
+      );
+    };
+
+    const signals: MemberHealthSignalDto[] = [
+      ratioSignal(MemberHealthSignalId.MATCH_SUCCESS_RATE, (_, h) => [
+        BigInt(h.match_success),
+        BigInt(h.match_total),
+      ]),
+      ratioSignal(MemberHealthSignalId.DEMAND_SUPPLY_RATIO, (s) => [
+        BigInt(s.buy_created_coin),
+        BigInt(s.sell_listed_coin),
+      ]),
+      ratioSignal(MemberHealthSignalId.SELLER_ACCEPT_RATE, (_, h) => [
+        BigInt(h.request_accepted),
+        BigInt(h.request_decided),
+      ]),
+      ratioSignal(MemberHealthSignalId.PAYMENT_TIMEOUT_RATE, (s) => [
+        BigInt(s.payment_timed_out),
+        BigInt(s.created_count),
+      ]),
+      ratioSignal(MemberHealthSignalId.DISPUTE_RATE, (s) => [
+        BigInt(s.disputes_opened),
+        BigInt(s.created_count),
+      ]),
+      toSignal(
+        MemberHealthSignalId.TRADE_DURATION_MEDIAN,
+        DashboardSignalUnit.SECONDS,
+        toSeconds(health.duration_median),
+        previousHealth ? toSeconds(previousHealth.duration_median) : null,
+        null,
+        null,
+      ),
+      toSignal(
+        MemberHealthSignalId.TRANSFER_STUCK,
+        DashboardSignalUnit.COUNT,
+        transferStuck.count,
+        null,
+        String(transferStuck.count),
+        null,
+      ),
+    ];
+
+    const median = (
+      pick: (h: MemberHealthRow) => string | null,
+    ): { value: number | null; previous: number | null } => ({
+      value: toSeconds(pick(health)),
+      previous: previousHealth ? toSeconds(pick(previousHealth)) : null,
+    });
+
+    return {
+      ...resolved.response,
+      asOf: now.toISOString(),
+      signals,
+      funnel,
+      stageMedians: {
+        createdToReported: median((h) => h.created_to_reported),
+        reportedToConfirmed: median((h) => h.reported_to_confirmed),
+        confirmedToCompleted: median((h) => h.confirmed_to_completed),
+      },
+      matchAttempts: {
+        value: Number(health.match_total),
+        previous: previousHealth ? Number(previousHealth.match_total) : null,
+      },
+    };
+  }
+
+  /** 매칭 성공률 · 판매자 수락률 · 완료 거래 시간 중앙값 */
+  private async queryHealth(window: DashboardWindow): Promise<MemberHealthRow> {
+    const rows = await this.dataSource.query<MemberHealthRow[]>(
+      `
+      WITH completed AS (
+        SELECT t.created_at, t.buyer_reported_paid_at, t.seller_confirmed_at, t.completed_at
+        FROM trades t
+        WHERE t.status::text = 'COMPLETED'
+          AND t.completed_at >= $1 AND t.completed_at < $2
+      )
+      SELECT
+        (SELECT COUNT(*) FROM matching_attempts m
+          WHERE m.result::text <> 'SUGGESTED'
+            AND m.attempted_at >= $1 AND m.attempted_at < $2)::int AS match_total,
+        (SELECT COUNT(*) FROM matching_attempts m
+          WHERE m.result::text = 'MATCHED'
+            AND m.attempted_at >= $1 AND m.attempted_at < $2)::int AS match_success,
+        (SELECT COUNT(*) FROM trade_requests r
+          WHERE r.status::text = 'ACCEPTED'
+            AND r.accepted_at >= $1 AND r.accepted_at < $2)::int AS request_accepted,
+        (SELECT COUNT(*) FROM trade_requests r
+          WHERE (r.status::text = 'ACCEPTED' AND r.accepted_at >= $1 AND r.accepted_at < $2)
+             OR (r.status::text = 'REJECTED' AND r.rejected_at >= $1 AND r.rejected_at < $2)
+             OR (r.status::text = 'EXPIRED' AND r.expired_at >= $1 AND r.expired_at < $2))::int AS request_decided,
+        (SELECT percentile_cont(0.5) WITHIN GROUP (
+          ORDER BY extract(epoch FROM completed_at - created_at)) FROM completed)::text AS duration_median,
+        (SELECT percentile_cont(0.5) WITHIN GROUP (
+          ORDER BY extract(epoch FROM buyer_reported_paid_at - created_at)) FROM completed
+          WHERE buyer_reported_paid_at IS NOT NULL)::text AS created_to_reported,
+        (SELECT percentile_cont(0.5) WITHIN GROUP (
+          ORDER BY extract(epoch FROM seller_confirmed_at - buyer_reported_paid_at)) FROM completed
+          WHERE buyer_reported_paid_at IS NOT NULL AND seller_confirmed_at IS NOT NULL)::text AS reported_to_confirmed,
+        (SELECT percentile_cont(0.5) WITHIN GROUP (
+          ORDER BY extract(epoch FROM completed_at - seller_confirmed_at)) FROM completed
+          WHERE seller_confirmed_at IS NOT NULL)::text AS confirmed_to_completed
+      `,
+      [window.start, window.end],
+    );
+    return rows[0];
+  }
+
+  /**
+   * 기간 내 생성된 구매 주문 코호트 (지금 상태까지). 거래는 구매 주문당 하나(ux_trades_buy_order_id).
+   * '매칭됨'은 거래 요청이나 거래가 생긴 주문 — 요청 없이 바로 거래가 된 경로도 단계가 줄지 않게.
+   */
+  private async queryFunnel(
+    window: DashboardWindow,
+  ): Promise<MemberDashboardHealthResponseDto['funnel']> {
+    const rows = await this.dataSource.query<
+      {
+        buy_orders: number;
+        matched: number;
+        trade_created: number;
+        payment_reported: number;
+        completed: number;
+      }[]
+    >(
+      `
+      SELECT COUNT(*)::int AS buy_orders,
+        (COUNT(*) FILTER (WHERE t.id IS NOT NULL OR EXISTS (
+          SELECT 1 FROM trade_requests r WHERE r.buy_order_id = b.id)))::int AS matched,
+        COUNT(t.id)::int AS trade_created,
+        (COUNT(t.id) FILTER (WHERE t.buyer_reported_paid_at IS NOT NULL))::int AS payment_reported,
+        (COUNT(t.id) FILTER (WHERE t.status::text = 'COMPLETED'))::int AS completed
+      FROM buy_orders b
+      LEFT JOIN trades t ON t.buy_order_id = b.id
+      WHERE b.created_at >= $1 AND b.created_at < $2
+      `,
+      [window.start, window.end],
+    );
+    const row = rows[0];
+    return {
+      buyOrders: Number(row?.buy_orders ?? 0),
+      matched: Number(row?.matched ?? 0),
+      tradeCreated: Number(row?.trade_created ?? 0),
+      paymentReported: Number(row?.payment_reported ?? 0),
+      completed: Number(row?.completed ?? 0),
+    };
+  }
+}
+
+function toSignal(
+  id: MemberHealthSignalId,
+  unit: DashboardSignalUnit,
+  value: number | null,
+  previous: number | null,
+  numerator: string | null,
+  denominator: string | null,
+): MemberHealthSignalDto {
+  const threshold = MEMBER_HEALTH_THRESHOLDS[id];
+  return {
+    id,
+    unit,
+    value,
+    previous,
+    level: evaluateSignalLevel(value, previous, threshold),
+    threshold,
+    numerator,
+    denominator,
+  };
+}
+
+/** percentile_cont 문자열 → 초 버림, 표본 없으면 null */
+function toSeconds(median: string | null): number | null {
+  return median == null ? null : Math.floor(Number(median));
 }

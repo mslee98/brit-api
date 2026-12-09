@@ -146,6 +146,8 @@ export async function seedTrade(
       | 'CANCELLED';
     endedAt?: string;
     coinTransferStartedAt?: string;
+    reportedAt?: string;
+    confirmedAt?: string;
   },
 ): Promise<string> {
   const id = randomUUID();
@@ -154,9 +156,9 @@ export async function seedTrade(
        seller_bank_account_id, seller_bank_code, seller_account_number, seller_account_holder_name,
        coin_amount, payment_amount, status, buyer_payment_timeout_seconds, buyer_payment_due_at,
        seller_confirmation_timeout_seconds, created_at, completed_at, cancelled_at,
-       coin_transfer_started_at)
+       coin_transfer_started_at, buyer_reported_paid_at, seller_confirmed_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, '088', '00000000', '홍길동', $8, $8, $9, 600,
-       $10::timestamptz + interval '10 minutes', 600, $10, $11, $12, $13)`,
+       $10::timestamptz + interval '10 minutes', 600, $10, $11, $12, $13, $14, $15)`,
     [
       id,
       `T-${id.slice(0, 8)}`,
@@ -171,6 +173,8 @@ export async function seedTrade(
       input.status === 'COMPLETED' ? (input.endedAt ?? null) : null,
       input.status === 'CANCELLED' ? (input.endedAt ?? null) : null,
       input.coinTransferStartedAt ?? null,
+      input.reportedAt ?? null,
+      input.confirmedAt ?? null,
     ],
   );
   return id;
@@ -218,19 +222,38 @@ export async function seedTradeRequest(
     sellOrderId: string;
     buyerUserId: string;
     sellerUserId: string;
-    status: 'PENDING_SELLER' | 'ACCEPTED' | 'EXPIRED';
+    status: 'PENDING_SELLER' | 'ACCEPTED' | 'REJECTED' | 'EXPIRED';
+    /** 결말 시각 → 상태에 맞는 accepted_at · rejected_at · expired_at */
+    decidedAt?: string;
   },
 ): Promise<void> {
   await ds.query(
     `INSERT INTO trade_requests (buy_order_id, sell_order_id, buyer_user_id, seller_user_id,
-       requested_coin_amount, match_type, status, expires_at, origin)
-     VALUES ($1, $2, $3, $4, 100, 'EXACT', $5, now() + interval '10 minutes', 'MATCHING')`,
+       requested_coin_amount, match_type, status, expires_at, origin,
+       accepted_at, rejected_at, expired_at)
+     VALUES ($1, $2, $3, $4, 100, 'EXACT', $5, now() + interval '10 minutes', 'MATCHING',
+       $6, $7, $8)`,
     [
       input.buyOrderId,
       input.sellOrderId,
       input.buyerUserId,
       input.sellerUserId,
       input.status,
+      input.status === 'ACCEPTED' ? (input.decidedAt ?? null) : null,
+      input.status === 'REJECTED' ? (input.decidedAt ?? null) : null,
+      input.status === 'EXPIRED' ? (input.decidedAt ?? null) : null,
     ],
+  );
+}
+
+export async function seedMatchingAttempt(
+  ds: DataSource,
+  buyOrderId: string,
+  result: 'MATCHED' | 'NO_MATCH' | 'SUGGESTED',
+  attemptedAt: string,
+): Promise<void> {
+  await ds.query(
+    `INSERT INTO matching_attempts (buy_order_id, result, attempted_at) VALUES ($1, $2, $3)`,
+    [buyOrderId, result, attemptedAt],
   );
 }
