@@ -1380,7 +1380,8 @@ export class TradeService {
       sellerBankAccount: {
         bankCode: trade.sellerBankCode,
         bankName,
-        accountNumber: maskAccountNumber(trade.sellerAccountNumber),
+        accountNumber: trade.sellerAccountNumber,
+        accountNumberMasked: maskAccountNumber(trade.sellerAccountNumber),
         holderName: trade.sellerAccountHolderName,
       },
       buyOrder: {
@@ -3159,7 +3160,8 @@ export class TradeService {
         sellerBankAccount: {
           bankCode: trade.sellerBankCode,
           bankName,
-          accountNumber: maskAccountNumber(trade.sellerAccountNumber),
+          accountNumber: trade.sellerAccountNumber,
+          accountNumberMasked: maskAccountNumber(trade.sellerAccountNumber),
           holderName: trade.sellerAccountHolderName,
         },
         buyerReportedPaidAt: trade.buyerReportedPaidAt,

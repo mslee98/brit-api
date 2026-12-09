@@ -1,3 +1,4 @@
+import { maskAccountNumber } from '../../common/utils/account-crypto.util';
 import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
@@ -969,6 +970,14 @@ describe('P0-6 TradeService', () => {
     );
     expect(buyerLot?.sourceType).toBe(CoinSourceType.P2P_PURCHASE);
     expect(buyerLot?.isSellable).toBe(true);
+  });
+
+  it('관리자 거래 상세: 계좌 스냅샷은 전체 번호와 마스킹 번호를 함께 준다', async () => {
+    const detail = await service.getAdminTrade(TRADE_ID);
+    expect(detail.sellerBankAccount.accountNumber).toBe('110123456789');
+    expect(detail.sellerBankAccount.accountNumberMasked).toBe(
+      maskAccountNumber('110123456789'),
+    );
   });
 
   it('구매자 Timeout → PAYMENT_TIMEOUT, reserved 유지', async () => {

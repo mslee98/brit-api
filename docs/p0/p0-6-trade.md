@@ -52,6 +52,7 @@ WAITING_SELLER_CONFIRMATION
 관리자:
 
 - `GET /admin/trades`, `GET /admin/trades/:id` (events, lots, dispute, 계좌 스냅샷)
+  - 계좌 스냅샷 `sellerBankAccount`는 **전체 `accountNumber`** 와 `accountNumberMasked`를 함께 준다 (`GET /admin/disputes/:id`의 `trade.sellerBankAccount`도 같다). 운영자가 입금을 직접 대조하기 위해 모든 관리자에게 공개 (2026-12-08 결정, `p0-2-registration.md` 계좌번호 항목과 같은 기준). 로그·감사·알림에는 남기지 않는다.
 - `GET /admin/trades` query: keyword / status / buyerUserId / sellerUserId / `partyUserId`(구매자·판매자 OR) / createdFrom / createdTo / isTimedOut. `partyUserId`는 인박스 Inspector 이력용.
 - `POST /admin/trades/:id/acknowledge-late-payment`
 - `POST /admin/trades/:id/mark-unpaid`

@@ -55,8 +55,12 @@ export class AdminSellerBankAccountDto {
   @ApiProperty()
   bankName!: string;
 
-  @ApiProperty({ description: '마스킹된 계좌번호' })
+  /** 거래 생성 시점 스냅샷의 전체 계좌번호 — 관리자 API 전용 (입금 대조용, 2026-12-08 결정) */
+  @ApiProperty({ description: '전체 계좌번호 (관리자 전용)' })
   accountNumber!: string;
+
+  @ApiProperty({ description: '마스킹된 계좌번호' })
+  accountNumberMasked!: string;
 
   @ApiProperty()
   holderName!: string;
