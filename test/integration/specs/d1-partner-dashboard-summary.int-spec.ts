@@ -1,18 +1,15 @@
-import { randomUUID } from 'crypto';
-import { DataSource } from 'typeorm';
-
 import { DashboardPeriod } from '../../../src/modules/dashboards/domain/enums/dashboard-period.enum';
 import { PartnerDashboardService } from '../../../src/modules/dashboards/partner-dashboard.service';
-import { FeeRoundingRule } from '../../../src/modules/partners/domain/enums/fee-rounding-rule.enum';
-import { FeeSettlementCycle } from '../../../src/modules/partners/domain/enums/fee-settlement-cycle.enum';
 import { PartnerExchangeStatus } from '../../../src/modules/partners/domain/enums/partner-exchange-status.enum';
 import { PartnerExchangeType } from '../../../src/modules/partners/domain/enums/partner-exchange-type.enum';
 import { PartnerFeeAccrualStatus } from '../../../src/modules/partners/domain/enums/partner-fee-accrual-status.enum';
 import { PartnerFeeTarget } from '../../../src/modules/partners/domain/enums/partner-fee-target.enum';
-import { PartnerExchangeEntity } from '../../../src/modules/partners/infrastructure/entities/partner-exchange.entity';
-import { PartnerFeeAccrualEntity } from '../../../src/modules/partners/infrastructure/entities/partner-fee-accrual.entity';
-import { PartnerFeePolicyEntity } from '../../../src/modules/partners/infrastructure/entities/partner-fee-policy.entity';
-import { seedRedeemFixture, type RedeemFixture } from '../setup/fixtures';
+import {
+  seedDashboardAccrual,
+  seedDashboardExchange,
+  seedDashboardPolicy,
+} from '../setup/dashboard-fixtures';
+import { seedRedeemFixture } from '../setup/fixtures';
 import {
   destroySharedIntegrationDataSource,
   resetIntegrationDb,
@@ -25,97 +22,6 @@ const PREVIOUS_NOON = new Date('2026-12-07T03:00:00.000Z');
 /** 집계 시각: 2026-12-09 KST */
 const NOW = new Date('2026-12-09T05:00:00.000Z');
 
-async function seedPolicy(
-  ds: DataSource,
-  fixture: RedeemFixture,
-  input: {
-    feeTarget: PartnerFeeTarget;
-    feeRateBps: number;
-    effectiveFrom: string;
-    effectiveTo?: string;
-    isActive?: boolean;
-  },
-): Promise<PartnerFeePolicyEntity> {
-  const repository = ds.getRepository(PartnerFeePolicyEntity);
-  return repository.save(
-    repository.create({
-      partnerId: fixture.partner.id,
-      feeTarget: input.feeTarget,
-      feeRateBps: input.feeRateBps,
-      fixedFeeAmount: '0',
-      roundingRule: FeeRoundingRule.FLOOR,
-      settlementCycle: FeeSettlementCycle.WEEKLY,
-      settlementWeekday: 1,
-      paymentDueDays: 3,
-      effectiveFrom: new Date(input.effectiveFrom),
-      effectiveTo: input.effectiveTo ? new Date(input.effectiveTo) : null,
-      isActive: input.isActive ?? true,
-      createdByUserId: fixture.user.id,
-    }),
-  );
-}
-
-async function seedExchange(
-  ds: DataSource,
-  fixture: RedeemFixture,
-  input: {
-    type: PartnerExchangeType;
-    amount: string;
-    status: PartnerExchangeStatus;
-    at: Date;
-  },
-): Promise<PartnerExchangeEntity> {
-  const repository = ds.getRepository(PartnerExchangeEntity);
-  const requestedAt = new Date(input.at.getTime() - 4_000);
-  return repository.save(
-    repository.create({
-      exchangeNumber: `D1-${randomUUID().slice(0, 8)}`,
-      idempotencyKey: `d1-${randomUUID()}`,
-      userPartnerLinkId: fixture.link.id,
-      userId: fixture.user.id,
-      partnerId: fixture.partner.id,
-      partnerAssetId: fixture.asset.id,
-      partnerClientId: fixture.client.id,
-      exchangeType: input.type,
-      amount: input.amount,
-      status: input.status,
-      partnerTransactionId: null,
-      requestedAt,
-      completedAt:
-        input.status === PartnerExchangeStatus.COMPLETED ? input.at : null,
-      failedAt:
-        input.status === PartnerExchangeStatus.FAILED_CONFIRMED
-          ? input.at
-          : null,
-    }),
-  );
-}
-
-async function seedAccrual(
-  ds: DataSource,
-  exchange: PartnerExchangeEntity,
-  policy: PartnerFeePolicyEntity,
-  totalFeeAmount: string,
-  status = PartnerFeeAccrualStatus.ACCRUED,
-): Promise<void> {
-  const repository = ds.getRepository(PartnerFeeAccrualEntity);
-  await repository.save(
-    repository.create({
-      partnerId: exchange.partnerId,
-      partnerExchangeId: exchange.id,
-      feePolicyId: policy.id,
-      exchangeType: exchange.exchangeType,
-      grossAmount: exchange.amount,
-      feeRateBps: policy.feeRateBps,
-      fixedFeeAmount: '0',
-      percentageFeeAmount: totalFeeAmount,
-      totalFeeAmount,
-      status,
-      accruedAt: exchange.completedAt ?? exchange.requestedAt,
-    }),
-  );
-}
-
 describe('D1 업체 대시보드 summary (실제 SQL)', () => {
   afterAll(async () => {
     await destroySharedIntegrationDataSource();
@@ -125,17 +31,17 @@ describe('D1 업체 대시보드 summary (실제 SQL)', () => {
     const ds = await resetIntegrationDb();
     const fixture = await seedRedeemFixture(ds);
 
-    const chargeContract = await seedPolicy(ds, fixture, {
+    const chargeContract = await seedDashboardPolicy(ds, fixture, {
       feeTarget: PartnerFeeTarget.CHARGE,
       feeRateBps: 60,
       effectiveFrom: '2026-01-01T00:00:00.000Z',
     });
-    const allContract = await seedPolicy(ds, fixture, {
+    const allContract = await seedDashboardPolicy(ds, fixture, {
       feeTarget: PartnerFeeTarget.ALL,
       feeRateBps: 70,
       effectiveFrom: '2026-01-01T00:00:00.000Z',
     });
-    const chargePromotion = await seedPolicy(ds, fixture, {
+    const chargePromotion = await seedDashboardPolicy(ds, fixture, {
       feeTarget: PartnerFeeTarget.CHARGE,
       feeRateBps: 30,
       effectiveFrom: '2026-12-01T00:00:00.000Z',
@@ -143,31 +49,31 @@ describe('D1 업체 대시보드 summary (실제 SQL)', () => {
     });
 
     // 12-08: 프로모션 충전 50,000 → 150 (계약이면 300)
-    const promoCharge = await seedExchange(ds, fixture, {
+    const promoCharge = await seedDashboardExchange(ds, fixture, {
       type: PartnerExchangeType.CHARGE,
       amount: '50000',
       status: PartnerExchangeStatus.COMPLETED,
       at: DAY_NOON,
     });
-    await seedAccrual(ds, promoCharge, chargePromotion, '150');
+    await seedDashboardAccrual(ds, promoCharge, chargePromotion, '150');
 
     // 12-08: 환전 30,000 → '전체' 계약 0.70% = 210
-    const redeem = await seedExchange(ds, fixture, {
+    const redeem = await seedDashboardExchange(ds, fixture, {
       type: PartnerExchangeType.REDEEM,
       amount: '30000',
       status: PartnerExchangeStatus.COMPLETED,
       at: DAY_NOON,
     });
-    await seedAccrual(ds, redeem, allContract, '210');
+    await seedDashboardAccrual(ds, redeem, allContract, '210');
 
     // 12-08: 무효 처리된 충전 20,000 (원금·건수는 전환에 남고 수수료에서는 voided로만)
-    const voidedCharge = await seedExchange(ds, fixture, {
+    const voidedCharge = await seedDashboardExchange(ds, fixture, {
       type: PartnerExchangeType.CHARGE,
       amount: '20000',
       status: PartnerExchangeStatus.COMPLETED,
       at: DAY_NOON,
     });
-    await seedAccrual(
+    await seedDashboardAccrual(
       ds,
       voidedCharge,
       chargeContract,
@@ -176,13 +82,13 @@ describe('D1 업체 대시보드 summary (실제 SQL)', () => {
     );
 
     // 12-08: 환전 실패 1건 · 지금 결과 확인 대기 충전 1건
-    await seedExchange(ds, fixture, {
+    await seedDashboardExchange(ds, fixture, {
       type: PartnerExchangeType.REDEEM,
       amount: '5000',
       status: PartnerExchangeStatus.FAILED_CONFIRMED,
       at: DAY_NOON,
     });
-    await seedExchange(ds, fixture, {
+    await seedDashboardExchange(ds, fixture, {
       type: PartnerExchangeType.CHARGE,
       amount: '10000',
       status: PartnerExchangeStatus.RECONCILIATION_REQUIRED,
@@ -190,13 +96,13 @@ describe('D1 업체 대시보드 summary (실제 SQL)', () => {
     });
 
     // 12-07 (직전 하루): 계약 충전 40,000 → 240
-    const previousCharge = await seedExchange(ds, fixture, {
+    const previousCharge = await seedDashboardExchange(ds, fixture, {
       type: PartnerExchangeType.CHARGE,
       amount: '40000',
       status: PartnerExchangeStatus.COMPLETED,
       at: PREVIOUS_NOON,
     });
-    await seedAccrual(ds, previousCharge, chargeContract, '240');
+    await seedDashboardAccrual(ds, previousCharge, chargeContract, '240');
 
     const service = new PartnerDashboardService(ds);
     const summary = await service.getSummary(
@@ -253,19 +159,19 @@ describe('D1 업체 대시보드 summary (실제 SQL)', () => {
     const ds = await resetIntegrationDb();
     const fixture = await seedRedeemFixture(ds);
 
-    const promotionOnly = await seedPolicy(ds, fixture, {
+    const promotionOnly = await seedDashboardPolicy(ds, fixture, {
       feeTarget: PartnerFeeTarget.CHARGE,
       feeRateBps: 0,
       effectiveFrom: '2026-12-01T00:00:00.000Z',
       effectiveTo: '2026-12-31T14:59:59.000Z',
     });
-    const exchange = await seedExchange(ds, fixture, {
+    const exchange = await seedDashboardExchange(ds, fixture, {
       type: PartnerExchangeType.CHARGE,
       amount: '20000',
       status: PartnerExchangeStatus.COMPLETED,
       at: DAY_NOON,
     });
-    await seedAccrual(ds, exchange, promotionOnly, '0');
+    await seedDashboardAccrual(ds, exchange, promotionOnly, '0');
 
     const summary = await new PartnerDashboardService(ds).getSummary(
       { period: DashboardPeriod.DAY, date: '2026-12-08' },

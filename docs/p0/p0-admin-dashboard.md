@@ -1,6 +1,6 @@
 # P0 Admin — 대시보드 API (회원 · 업체)
 
-> **문서 상태:** 계약 v0.3 · 2026-12-09 · **구현 중** — ✅ `buy_orders.expired_at` · ✅ KST 경계 유틸 + P8 KST 전환 · ✅ P1 `partners/summary` · 나머지 예정 (§7)
+> **문서 상태:** 계약 v0.3 · 2026-12-09 · **구현 중** — ✅ `buy_orders.expired_at` · ✅ KST 경계 유틸 + P8 KST 전환 · ✅ P1 `partners/summary` · ✅ P5 `integrity` · ✅ P6 `rates` · 나머지 예정 (§7)
 > **범위:** 어드민 홈의 **회원 대시보드**(P2P 거래)와 **업체 대시보드**(CHARGE/REDEEM · 수수료 수익) 조회 API. 읽기만 한다 — 상태를 바꾸는 엔드포인트 없음.
 > **설계 원본:** `brit-admin/docs/admin-home-dashboard-design.md` v0.6 (데이터 정의 §1 · 결정 §4). 지표의 **뜻**은 그 문서, **경로·응답·계산 SQL 기준**은 이 문서가 SoT다.
 > **폴더(예정):** `src/modules/dashboards/` — 컨트롤러 2개(`admin-member-dashboard`, `admin-partner-dashboard`) + 서비스 2개. **타 모듈 Repository를 주입하지 않는다.** 여러 도메인을 가로지르는 읽기 집계라 `transactions/transaction-history.service.ts`와 같이 `@InjectDataSource()` + 읽기 전용 SQL만 쓴다. 순수 함수는 import해 재사용한다(`partners/utils/partner-fee-policy-select.util.ts` `selectApplicableFeePolicy`, `partners/utils/partner-fee.util.ts` `calculateTotalFee`).
@@ -348,10 +348,10 @@
 | `id` | 계산 | `level` |
 |---|---|---|
 | `FEE_MISSING` | `partner_exchanges.status = COMPLETED` 인데 `partner_fee_accruals`(`partner_exchange_id` unique) 없음. 최근 90일 완료분 | `CRITICAL` |
-| `NO_POLICY_NOW` | `ACTIVE` 업체 × (`CHARGE`,`REDEEM`) 중 지금 적용할 정책 없음 (`selectApplicableFeePolicy(now)` 결과 null) | `CRITICAL` |
+| `NO_POLICY_NOW` | `ACTIVE` 업체 × (`CHARGE`,`REDEEM`) 중 지금 적용할 정책 없음 (서버 실행 규칙과 같은 선택: 활성 · 유효 기간 · 대상 일치 → '전체' · 시작 늦은 것 → 늦게 만든 것). `SUSPENDED`는 정책 감시만, 적용 정책 없음 계열은 보지 않는다 | `CRITICAL` |
 | `NO_POLICY_SOON` | 7일 안에 `effective_to`가 오는 정책 뒤에 같은 대상 적용 정책 없음 | `CRITICAL` |
 | `CALC_MISMATCH` | 발생 행 `total ≠ percentage + fixed`, 또는 `fee_rate_bps ≠ 연결 정책 fee_rate_bps` (최근 90일) | `CRITICAL` |
-| `SHADOWED_POLICY` | 활성 `ALL` 정책 기간에 같은 업체의 대상 일치 활성 정책이 겹침 (어드민 만들기 화면 경고와 같은 규칙) | `WARNING` |
+| `SHADOWED_POLICY` | **기간 한정** `ALL` 정책(끝나지 않음) 기간에 같은 업체의 대상 일치 활성 정책이 겹침 — 그 대상에는 프로모션이 안 들어간다. 계약끼리(충전 전용 계약 + '전체' 계약으로 환전 커버)는 정상 구성이라 보지 않는다 | `WARNING` |
 | `ZERO_RATE_CONTRACT` | 활성 · `effective_to IS NULL` · `fee_rate_bps = 0 AND fixed_fee_amount = 0` | `CRITICAL` (D-16) |
 | `LIMITED_ABOVE_CONTRACT` | 활성 기간 한정 정책 요율 > 같은 대상 계약 요율 | `WARNING` |
 | `LIMITED_ENDING_SOON` | 활성 기간 한정 정책 `effective_to ∈ [now, now+7일)` | `INFO` |
@@ -409,7 +409,7 @@ v2: p95 > 1초면 `daily_member_stats` · `daily_partner_stats`(KST 날짜 × �
 ## 7. 구현 순서
 
 1. ✅ `kst-range` 유틸 + 테스트 → P8 KST 전환 (응답에 `timezone`·`todayDate` 추가, 업체 포털과 함께)
-2. 업체: ✅ P1 (`dashboards/partner-dashboard.service.ts`, 통합 테스트 `d1-partner-dashboard-summary`) → P5 → P6 → P4 → P2 → P3 → P7 (수익·감시 먼저)
+2. 업체: ✅ P1 (`dashboards/partner-dashboard.service.ts`, 통합 테스트 `d1-partner-dashboard-summary`) → ✅ P5 · P6 (정책 타임라인 `utils/fee-policy-timeline.util.ts`, 통합 테스트 `d2-partner-dashboard-integrity-rates`) → P4 → P2 → P3 → P7 (수익·감시 먼저)
 3. 회원: M1 → M2 → M4 → M5 → M3 → M6
 4. brit-admin: 설계 §3 화면 (업체 → 회원), mock 모드 동시 작성
 
@@ -417,6 +417,7 @@ v2: p95 > 1초면 `daily_member_stats` · `daily_partner_stats`(KST 날짜 × �
 
 | 날짜 | 내용 |
 |---|---|
+| 2026-12-09 | v0.4 — P5·P6 구현. `SHADOWED_POLICY`를 기간 한정 '전체' 정책만으로 좁힘(계약끼리는 정상 구성). 정책 선택에 '늦게 만든 것' 동률 규칙 반영(P1 계약 조회 포함) |
 | 2026-12-09 | v0.3 — 구현 반영: `expired_at`, KST 유틸·P8 전환, P1. `ALL`의 `from`은 null로 확정. P1 응답 이름 확정(`completedCount`·`completedAmount`·`failedCount`, `avgFeePerExchange`는 건이 없으면 null) |
 | 2026-12-09 | v0.2 — `buy_orders.expired_at` 추가로 만료 건수를 근사 대신 정확히 센다. 서버 캐시 제거(v1), 집계는 `DataSource` 읽기 전용 SQL · `calculateTotalFee` 재사용 |
 | 2026-12-09 | v0.1 — 설계 문서 v0.6 §2를 계약으로 옮김. 엔티티·enum·인덱스 실측 반영(`trade_requests.rejection_reason_code`, `partner_coin_wallets`, 업체 포털·어드민 업체 요약이 UTC인 점 등). 오류 코드 `DASHBOARD_INVALID_PERIOD`·`DASHBOARD_RANGE_TOO_LARGE` 신규, 업체 대시보드 `FORBIDDEN` |

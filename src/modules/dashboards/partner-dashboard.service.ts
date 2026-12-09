@@ -3,18 +3,65 @@ import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 
 import { FeeRoundingRule } from '../partners/domain/enums/fee-rounding-rule.enum';
+import { PartnerStatus } from '../partners/domain/enums/partner-status.enum';
+import { DashboardCheckLevel } from './domain/enums/dashboard-check-level.enum';
+import { PartnerIntegrityCheckId } from './domain/enums/partner-integrity-check-id.enum';
 import { PartnerDashboardSummaryQueryDto } from './dto/dashboard-query.dto';
+import {
+  PartnerDashboardIntegrityResponseDto,
+  PartnerIntegrityCheckDto,
+  PartnerIntegrityItemDto,
+} from './dto/partner-dashboard-integrity-response.dto';
+import {
+  PartnerDashboardRatesResponseDto,
+  PartnerRateDto,
+} from './dto/partner-dashboard-rates-response.dto';
 import { PartnerDashboardSummaryResponseDto } from './dto/partner-dashboard-summary-response.dto';
 import {
   resolveDashboardRange,
   type DashboardWindow,
 } from './utils/dashboard-range.util';
 import {
+  applicablePolicyAt,
+  contractPolicyAt,
+  evaluatePartnerPolicies,
+  type ExchangeTarget,
+  type PolicySnapshot,
+} from './utils/fee-policy-timeline.util';
+import {
   summarizePromotionDiscount,
   type LimitedAccrualRow,
 } from './utils/promotion-discount.util';
 
 const EXCHANGE_TYPES = ['CHARGE', 'REDEEM'] as const;
+
+const LEVEL_RANK: Record<DashboardCheckLevel, number> = {
+  CRITICAL: 0,
+  WARNING: 1,
+  INFO: 2,
+};
+
+/** 수수료 누락·계산 불일치를 보는 최근 기간 */
+const INTEGRITY_LOOKBACK_MS = 90 * 24 * 60 * 60 * 1000;
+/** 감시 항목마다 돌려주는 관련 id 최대 개수 */
+const MAX_REF_IDS = 20;
+
+const INTEGRITY_LEVELS: Record<PartnerIntegrityCheckId, DashboardCheckLevel> = {
+  FEE_MISSING: DashboardCheckLevel.CRITICAL,
+  NO_POLICY_NOW: DashboardCheckLevel.CRITICAL,
+  NO_POLICY_SOON: DashboardCheckLevel.CRITICAL,
+  CALC_MISMATCH: DashboardCheckLevel.CRITICAL,
+  ZERO_RATE_CONTRACT: DashboardCheckLevel.CRITICAL,
+  SHADOWED_POLICY: DashboardCheckLevel.WARNING,
+  LIMITED_ABOVE_CONTRACT: DashboardCheckLevel.WARNING,
+  LIMITED_ENDING_SOON: DashboardCheckLevel.INFO,
+};
+/** 응답 순서: 위험 → 주의 → 알림 */
+const INTEGRITY_ORDER = Object.values(PartnerIntegrityCheckId).sort(
+  (a, b) => LEVEL_RANK[INTEGRITY_LEVELS[a]] - LEVEL_RANK[INTEGRITY_LEVELS[b]],
+);
+
+type IntegrityRow = { partner_id: string; count: number; ref_ids: string[] };
 type ExchangeType = (typeof EXCHANGE_TYPES)[number];
 
 /** 한 구간의 기간 값 (이번·직전 두 번 계산해 {value, previous}로 묶는다) */
@@ -311,7 +358,7 @@ export class PartnerDashboardService {
           AND cp.effective_to IS NULL
           AND cp.effective_from <= a.accrued_at
           AND cp.fee_target::text IN (a.exchange_type::text, 'ALL')
-        ORDER BY (cp.fee_target::text = a.exchange_type::text) DESC, cp.effective_from DESC
+        ORDER BY (cp.fee_target::text = a.exchange_type::text) DESC, cp.effective_from DESC, cp.created_at DESC
         LIMIT 1
       ) c ON true
       WHERE a.accrued_at >= $1 AND a.accrued_at < $2
@@ -492,6 +539,202 @@ export class PartnerDashboardService {
       [partnerId],
     );
     return Number(rows[0]?.count ?? 0);
+  }
+
+  /** 수익 누락·정책 감시 (P5, 지금 기준) */
+  async getIntegrity(
+    now = new Date(),
+  ): Promise<PartnerDashboardIntegrityResponseDto> {
+    const since = new Date(now.getTime() - INTEGRITY_LOOKBACK_MS);
+    const [partners, policies, missingRows, mismatchRows] = await Promise.all([
+      this.loadPartners([PartnerStatus.ACTIVE, PartnerStatus.SUSPENDED]),
+      this.loadPolicies(),
+      this.dataSource.query<IntegrityRow[]>(
+        `
+        SELECT e.partner_id AS partner_id,
+          COUNT(*)::int AS count,
+          (array_agg(e.id::text ORDER BY e.completed_at DESC))[1:${MAX_REF_IDS}] AS ref_ids
+        FROM partner_exchanges e
+        LEFT JOIN partner_fee_accruals a ON a.partner_exchange_id = e.id
+        WHERE e.status::text = 'COMPLETED'
+          AND e.completed_at >= $1
+          AND a.id IS NULL
+        GROUP BY e.partner_id
+        `,
+        [since],
+      ),
+      this.dataSource.query<IntegrityRow[]>(
+        `
+        SELECT a.partner_id AS partner_id,
+          COUNT(*)::int AS count,
+          (array_agg(a.id::text ORDER BY a.accrued_at DESC))[1:${MAX_REF_IDS}] AS ref_ids
+        FROM partner_fee_accruals a
+        JOIN partner_fee_policies p ON p.id = a.fee_policy_id
+        WHERE a.accrued_at >= $1
+          AND (a.total_fee_amount <> a.percentage_fee_amount + a.fixed_fee_amount
+            OR a.fee_rate_bps <> p.fee_rate_bps)
+        GROUP BY a.partner_id
+        `,
+        [since],
+      ),
+    ]);
+
+    const nameOf = new Map(partners.map((p) => [p.id, p.name]));
+    const checks = new Map<PartnerIntegrityCheckId, PartnerIntegrityCheckDto>();
+    const add = (
+      id: PartnerIntegrityCheckId,
+      item: PartnerIntegrityItemDto,
+      count = 1,
+    ) => {
+      const check = checks.get(id) ?? {
+        id,
+        level: INTEGRITY_LEVELS[id],
+        count: 0,
+        items: [],
+      };
+      check.count += count;
+      check.items.push(item);
+      checks.set(id, check);
+    };
+
+    for (const [id, rows] of [
+      [PartnerIntegrityCheckId.FEE_MISSING, missingRows],
+      [PartnerIntegrityCheckId.CALC_MISMATCH, mismatchRows],
+    ] as const) {
+      for (const row of rows) {
+        add(
+          id,
+          {
+            partnerId: row.partner_id,
+            partnerName: nameOf.get(row.partner_id) ?? '',
+            target: null,
+            refIds: row.ref_ids,
+          },
+          Number(row.count),
+        );
+      }
+    }
+
+    for (const partner of partners) {
+      const findings = evaluatePartnerPolicies(
+        partner.id,
+        policies.filter((p) => p.partnerId === partner.id),
+        now,
+        partner.status === PartnerStatus.ACTIVE,
+      );
+      for (const finding of findings) {
+        add(PartnerIntegrityCheckId[finding.id], {
+          partnerId: partner.id,
+          partnerName: partner.name,
+          target: finding.target,
+          refIds: finding.refIds,
+        });
+      }
+    }
+
+    return {
+      asOf: now.toISOString(),
+      checks: INTEGRITY_ORDER.flatMap((id) => {
+        const check = checks.get(id);
+        return check ? [check] : [];
+      }),
+    };
+  }
+
+  /** 업체별 지금 요율 (P6) — 운영 중·일시 정지 업체 */
+  async getRates(now = new Date()): Promise<PartnerDashboardRatesResponseDto> {
+    const [partners, policies] = await Promise.all([
+      this.loadPartners([PartnerStatus.ACTIVE, PartnerStatus.SUSPENDED]),
+      this.loadPolicies(),
+    ]);
+
+    const rateFor = (
+      partnerPolicies: PolicySnapshot[],
+      target: ExchangeTarget,
+    ): PartnerRateDto | null => {
+      const current = applicablePolicyAt(partnerPolicies, target, now);
+      if (!current) {
+        return null;
+      }
+      const contract = contractPolicyAt(partnerPolicies, target, now);
+      const after = current.effectiveTo
+        ? applicablePolicyAt(partnerPolicies, target, current.effectiveTo)
+        : null;
+      return {
+        policyId: current.id,
+        rateBps: current.feeRateBps,
+        fixedFee: current.fixedFeeAmount,
+        limited: current.effectiveTo !== null,
+        effectiveTo: current.effectiveTo?.toISOString() ?? null,
+        contractRateBps: contract?.feeRateBps ?? null,
+        afterRateBps: after?.feeRateBps ?? null,
+      };
+    };
+
+    return {
+      asOf: now.toISOString(),
+      items: partners.map((partner) => {
+        const partnerPolicies = policies.filter(
+          (p) => p.partnerId === partner.id,
+        );
+        return {
+          partnerId: partner.id,
+          partnerName: partner.name,
+          partnerStatus: partner.status,
+          CHARGE: rateFor(partnerPolicies, 'CHARGE'),
+          REDEEM: rateFor(partnerPolicies, 'REDEEM'),
+        };
+      }),
+    };
+  }
+
+  private loadPartners(
+    statuses: PartnerStatus[],
+  ): Promise<{ id: string; name: string; status: PartnerStatus }[]> {
+    return this.dataSource.query(
+      `
+      SELECT p.id, p.name, p.status::text AS status
+      FROM partners p
+      WHERE p.status::text = ANY($1::text[])
+      ORDER BY p.name
+      `,
+      [statuses],
+    );
+  }
+
+  /** 정책 테이블은 업체 수 × 수 건이라 전부 읽어 메모리에서 타임라인을 계산한다 */
+  private async loadPolicies(): Promise<PolicySnapshot[]> {
+    const rows = await this.dataSource.query<
+      {
+        id: string;
+        partner_id: string;
+        fee_target: string;
+        fee_rate_bps: number;
+        fixed_fee_amount: string;
+        effective_from: Date;
+        effective_to: Date | null;
+        is_active: boolean;
+        created_at: Date;
+      }[]
+    >(
+      `
+      SELECT id, partner_id, fee_target::text AS fee_target, fee_rate_bps,
+        fixed_fee_amount::text AS fixed_fee_amount, effective_from, effective_to,
+        is_active, created_at
+      FROM partner_fee_policies
+      `,
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      partnerId: row.partner_id,
+      feeTarget: row.fee_target,
+      feeRateBps: Number(row.fee_rate_bps),
+      fixedFeeAmount: row.fixed_fee_amount,
+      effectiveFrom: new Date(row.effective_from),
+      effectiveTo: row.effective_to ? new Date(row.effective_to) : null,
+      isActive: row.is_active,
+      createdAt: new Date(row.created_at),
+    }));
   }
 }
 
