@@ -2,11 +2,15 @@ import { Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 
+import { KST_TIME_ZONE } from '../../common/utils/kst-range.util';
 import { MAX_REF_IDS } from './dashboard.constants';
 import { MEMBER_HEALTH_THRESHOLDS } from './dashboard-thresholds';
 import { DashboardSignalUnit } from './domain/enums/dashboard-signal-unit.enum';
 import { MemberHealthSignalId } from './domain/enums/member-health-signal-id.enum';
-import { DashboardPeriodQueryDto } from './dto/dashboard-query.dto';
+import {
+  DashboardPeriodQueryDto,
+  DashboardSeriesQueryDto,
+} from './dto/dashboard-query.dto';
 import {
   DashboardBreakdownItemDto,
   MemberDashboardBreakdownsResponseDto,
@@ -15,13 +19,16 @@ import {
   MemberDashboardHealthResponseDto,
   MemberHealthSignalDto,
 } from './dto/member-dashboard-health-response.dto';
+import { MemberDashboardSeriesResponseDto } from './dto/member-dashboard-series-response.dto';
 import { MemberDashboardLiveResponseDto } from './dto/member-dashboard-live-response.dto';
 import { MemberDashboardSummaryResponseDto } from './dto/member-dashboard-summary-response.dto';
 import {
+  resolveDashboardBuckets,
   resolveDashboardRange,
   type DashboardWindow,
 } from './utils/dashboard-range.util';
 import { evaluateSignalLevel } from './utils/dashboard-signal.util';
+import { kstBucketKeySql } from './utils/dashboard-sql.util';
 import { ratioBps } from './utils/ratio.util';
 
 /** Coin 이체가 이보다 오래 걸리면 멈춘 거래로 본다 (AD-R8) */
@@ -74,6 +81,16 @@ type DisputeHandlingRow = {
   resolve_median: string | null;
   unassigned_median: string | null;
   repeat_members: number;
+};
+
+type SeriesMetric = 'completed' | 'created' | 'cancelled' | 'disputes';
+
+type SeriesRow = {
+  bucket: string;
+  metric: SeriesMetric;
+  count: number;
+  coin_amount: string | null;
+  payment_amount: string | null;
 };
 
 /** 한 구간의 회원 대시보드 값. 금액은 ::text로 받은 문자열 */
@@ -675,6 +692,95 @@ export class MemberDashboardService {
       [window.start, window.end],
     );
     return rows[0];
+  }
+
+  /** M3 — 버킷별 완료·생성·취소·분쟁 접수. 지표마다 자기 시각 컬럼으로 버킷을 나눈다 */
+  async getSeries(
+    query: DashboardSeriesQueryDto,
+    now = new Date(),
+  ): Promise<MemberDashboardSeriesResponseDto> {
+    const { window, keys } = resolveDashboardBuckets(
+      query.bucket,
+      query.from,
+      query.to,
+      now,
+    );
+    const rows = await this.dataSource.query<SeriesRow[]>(
+      `
+      SELECT ${kstBucketKeySql('t.completed_at', '$3')} AS bucket, 'completed' AS metric,
+        COUNT(*)::int AS count,
+        SUM(t.coin_amount)::text AS coin_amount,
+        SUM(t.payment_amount)::text AS payment_amount
+      FROM trades t
+      WHERE t.status::text = 'COMPLETED'
+        AND t.completed_at >= $1 AND t.completed_at < $2
+      GROUP BY 1
+      UNION ALL
+      SELECT ${kstBucketKeySql('t.created_at', '$3')}, 'created', COUNT(*)::int, NULL, NULL
+      FROM trades t
+      WHERE t.created_at >= $1 AND t.created_at < $2
+      GROUP BY 1
+      UNION ALL
+      SELECT ${kstBucketKeySql('t.cancelled_at', '$3')}, 'cancelled', COUNT(*)::int, NULL, NULL
+      FROM trades t
+      WHERE t.status::text = 'CANCELLED'
+        AND t.cancelled_at >= $1 AND t.cancelled_at < $2
+      GROUP BY 1
+      UNION ALL
+      SELECT ${kstBucketKeySql('d.requested_at', '$3')}, 'disputes', COUNT(*)::int, NULL, NULL
+      FROM trade_disputes d
+      WHERE d.requested_at >= $1 AND d.requested_at < $2
+      GROUP BY 1
+      `,
+      [window.start, window.end, query.bucket.toLowerCase()],
+    );
+
+    const buckets = new Map(
+      keys.map((key) => [
+        key,
+        {
+          key,
+          completedCount: 0,
+          completedCoinAmount: '0',
+          paymentAmount: '0',
+          createdCount: 0,
+          cancelledCount: 0,
+          disputesOpened: 0,
+        },
+      ]),
+    );
+    for (const row of rows) {
+      const bucket = buckets.get(row.bucket);
+      if (!bucket) {
+        continue;
+      }
+      const count = Number(row.count);
+      switch (row.metric) {
+        case 'completed':
+          bucket.completedCount = count;
+          bucket.completedCoinAmount = row.coin_amount ?? '0';
+          bucket.paymentAmount = row.payment_amount ?? '0';
+          break;
+        case 'created':
+          bucket.createdCount = count;
+          break;
+        case 'cancelled':
+          bucket.cancelledCount = count;
+          break;
+        case 'disputes':
+          bucket.disputesOpened = count;
+          break;
+      }
+    }
+
+    return {
+      bucket: query.bucket,
+      from: query.from,
+      to: query.to,
+      timezone: KST_TIME_ZONE,
+      asOf: now.toISOString(),
+      items: [...buckets.values()],
+    };
   }
 }
 

@@ -16,8 +16,8 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { UserRole } from '../users/domain/enums/user-role.enum';
 import {
   DashboardPeriodQueryDto,
-  DashboardSeriesQueryDto,
   PartnerDashboardRankingQueryDto,
+  PartnerDashboardSeriesQueryDto,
   PartnerDashboardSummaryQueryDto,
 } from './dto/dashboard-query.dto';
 import { PartnerDashboardIntegrityResponseDto } from './dto/partner-dashboard-integrity-response.dto';
@@ -98,7 +98,7 @@ export class AdminPartnerDashboardController {
   @ApiOkResponse({ type: PartnerDashboardSeriesResponseDto })
   async getSeries(
     @CurrentUser() user: AuthenticatedUser,
-    @Query() query: DashboardSeriesQueryDto,
+    @Query() query: PartnerDashboardSeriesQueryDto,
   ): Promise<PartnerDashboardSeriesResponseDto> {
     await this.adminAccessService.assertIsLeaderOrSysAdmin(user);
     return this.partnerDashboardService.getSeries(query);

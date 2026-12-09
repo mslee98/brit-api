@@ -1,6 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 
-import { DashboardBucket } from '../domain/enums/dashboard-bucket.enum';
+import { DashboardSeriesMetaDto } from './dashboard-common.dto';
 
 /** 수수료·할인은 accrued_at, 원금·건수는 전환 completed_at 기준 */
 export class PartnerSeriesItemDto {
@@ -29,22 +29,7 @@ export class PartnerSeriesItemDto {
   countRedeem!: number;
 }
 
-export class PartnerDashboardSeriesResponseDto {
-  @ApiProperty({ enum: DashboardBucket })
-  bucket!: DashboardBucket;
-
-  @ApiProperty()
-  from!: string;
-
-  @ApiProperty()
-  to!: string;
-
-  @ApiProperty({ example: 'Asia/Seoul' })
-  timezone!: string;
-
-  @ApiProperty()
-  asOf!: string;
-
+export class PartnerDashboardSeriesResponseDto extends DashboardSeriesMetaDto {
   @ApiProperty({ nullable: true, type: String })
   partnerId!: string | null;
 

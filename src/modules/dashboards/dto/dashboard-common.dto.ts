@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
+import { DashboardBucket } from '../domain/enums/dashboard-bucket.enum';
 import { DashboardPeriod } from '../domain/enums/dashboard-period.enum';
 
 export class DashboardRangeDto {
@@ -75,4 +76,22 @@ export class DashboardNullableAmountValueDto {
 
   @ApiProperty({ nullable: true, type: String })
   previous!: string | null;
+}
+
+/** 추이 응답 공통 머리 (p0-admin-dashboard.md §2.3) */
+export class DashboardSeriesMetaDto {
+  @ApiProperty({ enum: DashboardBucket })
+  bucket!: DashboardBucket;
+
+  @ApiProperty({ description: '요청한 KST 시작 날짜' })
+  from!: string;
+
+  @ApiProperty({ description: '요청한 KST 끝 날짜 (포함)' })
+  to!: string;
+
+  @ApiProperty({ example: 'Asia/Seoul' })
+  timezone!: string;
+
+  @ApiProperty()
+  asOf!: string;
 }

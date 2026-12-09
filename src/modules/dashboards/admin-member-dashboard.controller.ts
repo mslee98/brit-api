@@ -11,10 +11,14 @@ import { RolesGuard } from '../../common/guards/roles.guard';
 import { ActiveAdminGuard } from '../admins/guards/active-admin.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { UserRole } from '../users/domain/enums/user-role.enum';
-import { DashboardPeriodQueryDto } from './dto/dashboard-query.dto';
+import {
+  DashboardPeriodQueryDto,
+  DashboardSeriesQueryDto,
+} from './dto/dashboard-query.dto';
 import { MemberDashboardBreakdownsResponseDto } from './dto/member-dashboard-breakdowns-response.dto';
 import { MemberDashboardHealthResponseDto } from './dto/member-dashboard-health-response.dto';
 import { MemberDashboardLiveResponseDto } from './dto/member-dashboard-live-response.dto';
+import { MemberDashboardSeriesResponseDto } from './dto/member-dashboard-series-response.dto';
 import { MemberDashboardSummaryResponseDto } from './dto/member-dashboard-summary-response.dto';
 import { MemberDashboardService } from './member-dashboard.service';
 
@@ -70,5 +74,16 @@ export class AdminMemberDashboardController {
     @Query() query: DashboardPeriodQueryDto,
   ): Promise<MemberDashboardBreakdownsResponseDto> {
     return this.memberDashboardService.getBreakdowns(query);
+  }
+
+  @Get('series')
+  @ApiOperation({
+    summary: '회원 대시보드 — 완료·생성·취소·분쟁 추이',
+  })
+  @ApiOkResponse({ type: MemberDashboardSeriesResponseDto })
+  getSeries(
+    @Query() query: DashboardSeriesQueryDto,
+  ): Promise<MemberDashboardSeriesResponseDto> {
+    return this.memberDashboardService.getSeries(query);
   }
 }

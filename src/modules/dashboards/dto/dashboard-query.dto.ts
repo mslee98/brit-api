@@ -55,7 +55,9 @@ export class DashboardSeriesQueryDto {
   })
   @Matches(/^\d{4}-\d{2}-\d{2}$/)
   to!: string;
+}
 
+export class PartnerDashboardSeriesQueryDto extends DashboardSeriesQueryDto {
   @ApiPropertyOptional({ description: '주면 그 업체만' })
   @IsOptional()
   @IsUUID()

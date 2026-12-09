@@ -12,8 +12,8 @@ import { PartnerIntegrityCheckId } from './domain/enums/partner-integrity-check-
 import { PartnerRankingSort } from './domain/enums/partner-ranking-sort.enum';
 import {
   DashboardPeriodQueryDto,
-  DashboardSeriesQueryDto,
   PartnerDashboardRankingQueryDto,
+  PartnerDashboardSeriesQueryDto,
   PartnerDashboardSummaryQueryDto,
 } from './dto/dashboard-query.dto';
 import {
@@ -56,6 +56,7 @@ import {
   type ExchangeTarget,
   type PolicySnapshot,
 } from './utils/fee-policy-timeline.util';
+import { kstBucketKeySql } from './utils/dashboard-sql.util';
 import { groupBy } from './utils/group-by.util';
 import { ratioBps } from './utils/ratio.util';
 import {
@@ -917,7 +918,7 @@ export class PartnerDashboardService {
 
   /** 추이 (P3) — 수수료·할인은 accrued_at, 원금·건수는 completed_at 기준. 빈 버킷은 0 */
   async getSeries(
-    query: DashboardSeriesQueryDto,
+    query: PartnerDashboardSeriesQueryDto,
     now = new Date(),
   ): Promise<PartnerDashboardSeriesResponseDto> {
     const { window, keys } = resolveDashboardBuckets(
@@ -933,7 +934,7 @@ export class PartnerDashboardService {
         { bucket: string; exchange_type: string; fee: string }[]
       >(
         `
-        SELECT to_char(date_trunc($3, a.accrued_at AT TIME ZONE '${KST_TIME_ZONE}'), 'YYYY-MM-DD') AS bucket,
+        SELECT ${kstBucketKeySql('a.accrued_at', '$3')} AS bucket,
           a.exchange_type::text AS exchange_type,
           COALESCE(SUM(a.total_fee_amount), 0)::text AS fee
         FROM partner_fee_accruals a
@@ -953,7 +954,7 @@ export class PartnerDashboardService {
         }[]
       >(
         `
-        SELECT to_char(date_trunc($3, e.completed_at AT TIME ZONE '${KST_TIME_ZONE}'), 'YYYY-MM-DD') AS bucket,
+        SELECT ${kstBucketKeySql('e.completed_at', '$3')} AS bucket,
           e.exchange_type::text AS exchange_type,
           COUNT(*)::int AS count,
           COALESCE(SUM(e.amount), 0)::text AS amount
