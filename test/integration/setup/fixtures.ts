@@ -124,7 +124,8 @@ export async function seedRedeemFixture(
     userRepo.create({
       loginId: `int_${randomUUID().slice(0, 10)}`,
       passwordHash: 'x',
-      phoneE164: `+8210${String(Date.now()).slice(-8)}`,
+      // 같은 ms에 여러 업체를 만들어도 phone unique가 겹치지 않게 난수로 만든다.
+      phoneE164: `+8210${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`,
       status: UserStatus.PENDING,
     }),
   );
