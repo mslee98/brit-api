@@ -5,17 +5,16 @@ import { hostname } from 'os';
 import { randomUUID } from 'crypto';
 import { DataSource } from 'typeorm';
 
-import { decryptAccountNumber } from '../../common/utils/account-crypto.util';
 import {
   PARTNER_WEBHOOK_BACKFILL_BATCH_SIZE,
   PARTNER_WEBHOOK_DELIVERY_BATCH_SIZE,
   PARTNER_WEBHOOK_DELIVERY_INTERVAL_MS,
   PARTNER_WEBHOOK_DELIVERY_LEASE_MS,
 } from './domain/constants/partner-webhook-delivery.constants';
-import { PartnerClientSecretStatus } from './domain/enums/partner-client-secret-status.enum';
 import { PartnerClientSecretType } from './domain/enums/partner-client-secret-type.enum';
 import { PartnerExchangeEventType } from './domain/enums/partner-exchange-event-type.enum';
 import { PartnerWebhookDeliveryStatus } from './domain/enums/partner-webhook-delivery-status.enum';
+import { PartnerClientEntity } from './infrastructure/entities/partner-client.entity';
 import { PartnerClientSecretEntity } from './infrastructure/entities/partner-client-secret.entity';
 import { PartnerExchangeEventEntity } from './infrastructure/entities/partner-exchange-event.entity';
 import { PartnerExchangeEntity } from './infrastructure/entities/partner-exchange.entity';
@@ -23,7 +22,12 @@ import { PartnerPaymentIntentEntity } from './infrastructure/entities/partner-pa
 import { PartnerWebhookDeliveryEntity } from './infrastructure/entities/partner-webhook-delivery.entity';
 import { UserPartnerLinkEntity } from './infrastructure/entities/user-partner-link.entity';
 import { PartnerWebhookDeliveriesService } from './partner-webhook-deliveries.service';
-import { signWebhookPayload } from './utils/partner-webhook-hmac.util';
+import { loadPartnerSigningKeys } from './utils/partner-signing-keys.util';
+import {
+  PartnerWebhookSendErrorCode,
+  sendSignedPartnerWebhook,
+  webhookSendLastError,
+} from './utils/partner-webhook-send.util';
 
 type ClaimedDelivery = {
   delivery: PartnerWebhookDeliveryEntity;
@@ -31,11 +35,6 @@ type ClaimedDelivery = {
   fenceToken: string;
 };
 
-const TIMESTAMP_HEADER = 'X-Brit-Timestamp';
-const SIGNATURE_HEADER = 'X-Brit-Signature';
-const KEY_ID_HEADER = 'X-Brit-Key-Id';
-const EVENT_ID_HEADER = 'X-Brit-Event-Id';
-const DEFAULT_TIMEOUT_MS = 8_000;
 
 /**
  * B4-5: Webhook Delivery Worker + Event Scanner.
@@ -112,6 +111,9 @@ export class PartnerWebhookDeliveryWorker {
       INNER JOIN partner_exchanges x ON x.id = e.partner_exchange_id
       INNER JOIN partner_clients c ON c.id = x.partner_client_id
       WHERE c.webhook_url IS NOT NULL
+        AND c.webhook_enabled_at IS NOT NULL
+        -- URL을 켜기 전 이벤트는 백필하지 않는다 (늦게 등록해도 과거 이벤트가 한꺼번에 나가지 않게)
+        AND e.created_at >= c.webhook_enabled_at
         AND e.event_type IN ($1, $2)
         AND NOT EXISTS (
           SELECT 1
@@ -244,17 +246,31 @@ export class PartnerWebhookDeliveryWorker {
       return;
     }
 
-    const secret = await this.dataSource
-      .getRepository(PartnerClientSecretEntity)
-      .findOne({
-        where: {
-          partnerClientId: item.delivery.partnerClientId,
-          secretType: PartnerClientSecretType.WEBHOOK_SECRET,
-          status: PartnerClientSecretStatus.ACTIVE,
-        },
-        order: { createdAt: 'DESC' },
-      });
-    if (!secret?.secretEncrypted) {
+    const client = await this.dataSource
+      .getRepository(PartnerClientEntity)
+      .findOne({ where: { id: item.delivery.partnerClientId } });
+    if (!client) {
+      await this.deliveriesService.markSkipped(
+        item.delivery.id,
+        item.lockedBy,
+        item.fenceToken,
+        'CLIENT_NOT_FOUND',
+      );
+      return;
+    }
+
+    // 회전 유예 중이면 직전 키도 함께 받아 병행 서명한다.
+    const keys = await loadPartnerSigningKeys(
+      this.dataSource.getRepository(PartnerClientSecretEntity),
+      {
+        partnerClientId: client.id,
+        secretType: PartnerClientSecretType.WEBHOOK_SECRET,
+        encryptionKey: this.configService.getOrThrow<string>(
+          'ACCOUNT_ENCRYPTION_KEY',
+        ),
+      },
+    );
+    if (!keys) {
       await this.deliveriesService.rescheduleOrFail(
         item.delivery.id,
         item.lockedBy,
@@ -267,14 +283,6 @@ export class PartnerWebhookDeliveryWorker {
       );
       return;
     }
-
-    const encryptionKey = this.configService.getOrThrow<string>(
-      'ACCOUNT_ENCRYPTION_KEY',
-    );
-    const signingSecret = decryptAccountNumber(
-      secret.secretEncrypted,
-      encryptionKey,
-    );
 
     const intent = await this.dataSource
       .getRepository(PartnerPaymentIntentEntity)
@@ -302,60 +310,42 @@ export class PartnerWebhookDeliveryWorker {
       failureCode: exchange.failureCode,
     };
     const rawBody = JSON.stringify(bodyObj);
-    const timestamp = String(Math.floor(Date.now() / 1000));
-    const signature = signWebhookPayload(signingSecret, timestamp, rawBody);
+    const result = await sendSignedPartnerWebhook({
+      destinationUrl: item.delivery.destinationUrl,
+      environment: client.environment,
+      keys,
+      eventId: event.id,
+      rawBody,
+    });
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
-    let httpStatus: number | null = null;
-    try {
-      const response = await fetch(item.delivery.destinationUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          [TIMESTAMP_HEADER]: timestamp,
-          [SIGNATURE_HEADER]: signature,
-          [KEY_ID_HEADER]: secret.id,
-          [EVENT_ID_HEADER]: event.id,
-        },
-        body: rawBody,
-        signal: controller.signal,
-      });
-      httpStatus = response.status;
-      if (response.ok) {
-        await this.deliveriesService.markDelivered(
-          item.delivery.id,
-          item.lockedBy,
-          item.fenceToken,
-          httpStatus,
-        );
-        return;
-      }
-      const snippet = (await response.text()).slice(0, 200);
-      await this.deliveriesService.rescheduleOrFail(
+    if (result.ok) {
+      await this.deliveriesService.markDelivered(
         item.delivery.id,
         item.lockedBy,
         item.fenceToken,
-        item.delivery.attemptCount,
-        {
-          httpStatus,
-          lastError: `HTTP_${httpStatus}:${snippet}`,
-        },
+        result.httpStatus,
       );
-    } catch (error) {
-      await this.deliveriesService.rescheduleOrFail(
-        item.delivery.id,
-        item.lockedBy,
-        item.fenceToken,
-        item.delivery.attemptCount,
-        {
-          httpStatus,
-          lastError:
-            error instanceof Error ? error.message : String(error),
-        },
-      );
-    } finally {
-      clearTimeout(timer);
+      return;
     }
+    // 안전하지 않은 URL은 재시도해도 같다. 전송을 멈추고 운영자가 URL을 고친 뒤 재전송한다.
+    if (result.errorCode === PartnerWebhookSendErrorCode.URL_UNSAFE) {
+      await this.deliveriesService.markSkipped(
+        item.delivery.id,
+        item.lockedBy,
+        item.fenceToken,
+        webhookSendLastError(result),
+      );
+      return;
+    }
+    await this.deliveriesService.rescheduleOrFail(
+      item.delivery.id,
+      item.lockedBy,
+      item.fenceToken,
+      item.delivery.attemptCount,
+      {
+        httpStatus: result.httpStatus,
+        lastError: webhookSendLastError(result),
+      },
+    );
   }
 }

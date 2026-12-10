@@ -52,8 +52,14 @@ import { PartnerFeePoliciesService } from './partner-fee-policies.service';
 import { PartnerMembersService } from './partner-members.service';
 import {
   CreatePartnerExchangeOpsNoteDto,
+  PartnerWebhookRetryResponseDto,
   SearchReconciliationsDto,
 } from './dto/partner-reconciliation.dto';
+import {
+  PartnerClientUpdatedResponseDto,
+  PartnerClientInFlightResponseDto,
+  PartnerWebhookTestResponseDto,
+} from './dto/partner-client-response.dto';
 import { PartnerReconActionDto } from './dto/partner-recon-action.dto';
 import { PartnerPortalService } from './partner-portal.service';
 import { PartnerReconciliationService } from './partner-reconciliation.service';
@@ -491,7 +497,10 @@ export class AdminPartnersController {
   @HttpCode(200)
   @ApiOperation({
     summary: 'B4-6 Webhook Delivery 재전송 (원장 불변)',
+    description:
+      'Client의 현재 Webhook URL로 목적지를 갱신해 다시 보낸다. Webhook URL이 없으면 PARTNER_WEBHOOK_URL_NOT_CONFIGURED.',
   })
+  @ApiOkResponse({ type: PartnerWebhookRetryResponseDto })
   retryWebhookDelivery(
     @CurrentUser() user: AuthenticatedUser,
     @Param('partnerId', ParseUUIDPipe) partnerId: string,
@@ -512,7 +521,10 @@ export class AdminPartnersController {
   @ApiOperation({
     summary:
       '업체 Client 수정 (name·webhook·processingModel·operationsBaseUrl·scopes·origins)',
+    description:
+      'Webhook URL이 바뀌면 대기 중 Delivery를 새 URL로 옮기고, 지우면 대기 건을 SKIPPED로 멈춘다. changeSummary에 바뀐 필드·이관 건수·후속 안내가 담긴다.',
   })
+  @ApiOkResponse({ type: PartnerClientUpdatedResponseDto })
   updateClient(
     @CurrentUser() user: AuthenticatedUser,
     @Param('partnerId', ParseUUIDPipe) partnerId: string,
@@ -526,6 +538,41 @@ export class AdminPartnersController {
       partnerClientId,
       body,
       resolveClientIp(req),
+    );
+  }
+
+  @Get(':partnerId/clients/:partnerClientId/in-flight')
+  @ApiOperation({
+    summary: '연동 주소 전환 전 점검 (진행 중 거래 수)',
+    description:
+      'Operations·Webhook 주소를 바꾸기 전에 이 Client로 끝나지 않은 Exchange·결제 Intent·Webhook 수를 센다. readyToSwitchOperations가 true일 때 Operations 주소를 바꾼다.',
+  })
+  @ApiOkResponse({ type: PartnerClientInFlightResponseDto })
+  getClientInFlight(
+    @Param('partnerId', ParseUUIDPipe) partnerId: string,
+    @Param('partnerClientId', ParseUUIDPipe) partnerClientId: string,
+  ) {
+    return this.partnerClientsService.getClientInFlight(
+      partnerId,
+      partnerClientId,
+    );
+  }
+
+  @Post(':partnerId/clients/:partnerClientId/webhook-test')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Webhook 테스트 전송 (진단용 · 원장 불변)',
+    description:
+      '서명한 WEBHOOK_TEST 이벤트를 현재 Webhook URL로 한 번 보낸다. 도메인 이전 직후 수신 여부를 확인할 때 쓴다.',
+  })
+  @ApiOkResponse({ type: PartnerWebhookTestResponseDto })
+  testWebhook(
+    @Param('partnerId', ParseUUIDPipe) partnerId: string,
+    @Param('partnerClientId', ParseUUIDPipe) partnerClientId: string,
+  ) {
+    return this.partnerClientsService.sendTestWebhook(
+      partnerId,
+      partnerClientId,
     );
   }
 

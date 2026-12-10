@@ -18,6 +18,7 @@ import { PartnerStatus } from '../domain/enums/partner-status.enum';
 import { PartnerDomainException } from '../exceptions/partner.exceptions';
 import { PartnerClientScopeEntity } from '../infrastructure/entities/partner-client-scope.entity';
 import { PartnerClientSecretEntity } from '../infrastructure/entities/partner-client-secret.entity';
+import { isPartnerSecretUsable } from '../utils/partner-signing-keys.util';
 import { PartnerClientEntity } from '../infrastructure/entities/partner-client.entity';
 import { PartnerEntity } from '../infrastructure/entities/partner.entity';
 
@@ -86,8 +87,12 @@ export class PartnerClientAuthGuard implements CanActivate {
         status: PartnerClientSecretStatus.ACTIVE,
       },
     });
+    // 회전 유예(expiresAt)가 지난 이전 키는 인정하지 않는다.
+    const now = new Date();
     let matched = false;
-    for (const secret of secrets) {
+    for (const secret of secrets.filter((row) =>
+      isPartnerSecretUsable(row, now),
+    )) {
       if (await verifySecret(apiSecret, secret.secretHash)) {
         matched = true;
         break;

@@ -208,3 +208,33 @@ export class ReconciliationDetailDto {
   @ApiProperty({ type: [ReconciliationOpsNoteDto] })
   notes!: ReconciliationOpsNoteDto[];
 }
+
+/** 어드민 Webhook 재전송 결과. 어디로 다시 보내는지 운영자가 바로 확인할 수 있게 한다. */
+export class PartnerWebhookRetryResponseDto {
+  @ApiProperty()
+  id!: string;
+
+  @ApiProperty({ enum: PartnerWebhookDeliveryStatus })
+  status!: PartnerWebhookDeliveryStatus;
+
+  @ApiProperty({
+    description: '이번 재전송 목적지 (Client의 현재 Webhook URL)',
+  })
+  destinationUrl!: string;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    description: '목적지가 바뀐 경우 이전 URL. 같으면 null',
+  })
+  previousDestinationUrl!: string | null;
+
+  @ApiProperty({
+    description:
+      '재전송 기회 횟수. 최대 시도 횟수를 이미 넘긴 건은 1회만 다시 보내고, 실패하면 다시 FAILED가 된다.',
+    example: 1,
+  })
+  remainingAttempts!: number;
+
+  @ApiProperty({ example: '현재 Webhook URL로 곧 다시 보내요.' })
+  message!: string;
+}

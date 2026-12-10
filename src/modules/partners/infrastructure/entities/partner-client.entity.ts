@@ -53,6 +53,10 @@ export class PartnerClientEntity {
   @Column({ type: 'varchar', length: 500, name: 'webhook_url', nullable: true })
   webhookUrl!: string | null;
 
+  /** Webhook URL을 켠(null → URL) 시각. 백필은 이 시각 이후 이벤트만 채운다. URL을 지우면 null */
+  @Column({ type: 'timestamptz', name: 'webhook_enabled_at', nullable: true })
+  webhookEnabledAt!: Date | null;
+
   @Column({
     type: 'varchar',
     length: 30,

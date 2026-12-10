@@ -7,6 +7,7 @@ import { ServeStaticModule } from '@nestjs/serve-static';
 
 import { RealtimeModule } from './common/realtime/realtime.module';
 import { resolveAssetRootPath } from './common/utils/asset-root-path.util';
+import { validateDeploymentEnv } from './common/utils/deployment-env.util';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { DatabaseModule } from './database/database.module';
@@ -31,6 +32,7 @@ import { UsersModule } from './modules/users/users.module';
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: ['.env.local', '.env'],
+      validate: validateDeploymentEnv,
     }),
     ScheduleModule.forRoot(),
     ServeStaticModule.forRootAsync({

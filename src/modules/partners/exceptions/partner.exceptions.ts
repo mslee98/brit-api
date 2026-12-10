@@ -544,6 +544,22 @@ export class PartnerDomainException {
     });
   }
 
+  static webhookUrlNotConfigured(): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_WEBHOOK_URL_NOT_CONFIGURED',
+      message:
+        '업체 Client에 Webhook URL이 없어요. 먼저 Webhook URL을 등록해 주세요.',
+    });
+  }
+
+  static webhookSecretMissing(): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_WEBHOOK_SECRET_MISSING',
+      message:
+        '쓸 수 있는 Webhook 서명 키가 없어요. 연동 설정 수정에서 서명 키를 새로 발급해 주세요.',
+    });
+  }
+
   static webhookUrlInvalid(): BadRequestException {
     return new BadRequestException({
       code: 'PARTNER_WEBHOOK_URL_INVALID',

@@ -9,6 +9,7 @@ import {
 import { AuditLogService } from '../admins/audit-log.service';
 import { AuditActionType } from '../admins/domain/enums/audit-action-type.enum';
 import { AuditTargetType } from '../admins/domain/enums/audit-target-type.enum';
+import { PARTNER_WEBHOOK_DELIVERY_MAX_ATTEMPTS } from './domain/constants/partner-webhook-delivery.constants';
 import { PartnerExchangeOpsNoteAction } from './domain/enums/partner-exchange-ops-note-action.enum';
 import { PartnerExchangeStatus } from './domain/enums/partner-exchange-status.enum';
 import { PartnerExternalResultStatus } from './domain/enums/partner-external-result-status.enum';
@@ -20,6 +21,7 @@ import {
   ReconciliationOpsNoteDto,
   ReconciliationQueueItemDto,
   type ReconPriority,
+  PartnerWebhookRetryResponseDto,
   SearchReconciliationsDto,
 } from './dto/partner-reconciliation.dto';
 import { PartnerDomainException } from './exceptions/partner.exceptions';
@@ -31,6 +33,7 @@ import { PartnerExchangeJobEntity } from './infrastructure/entities/partner-exch
 import { PartnerExchangeOpsNoteEntity } from './infrastructure/entities/partner-exchange-ops-note.entity';
 import { PartnerPaymentIntentEntity } from './infrastructure/entities/partner-payment-intent.entity';
 import { PartnerEntity } from './infrastructure/entities/partner.entity';
+import { PartnerClientEntity } from './infrastructure/entities/partner-client.entity';
 import { PartnerWebhookDeliveryEntity } from './infrastructure/entities/partner-webhook-delivery.entity';
 import { PartnerChargeSettlementService } from './partner-charge-settlement.service';
 import { PartnerOperationsService } from './partner-operations.service';
@@ -66,6 +69,8 @@ export class PartnerReconciliationService {
     private readonly intentRepository: Repository<PartnerPaymentIntentEntity>,
     @InjectRepository(PartnerEntity)
     private readonly partnerRepository: Repository<PartnerEntity>,
+    @InjectRepository(PartnerClientEntity)
+    private readonly clientRepository: Repository<PartnerClientEntity>,
     private readonly operationsService: PartnerOperationsService,
     private readonly chargeSettlementService: PartnerChargeSettlementService,
     private readonly auditLogService: AuditLogService,
@@ -478,7 +483,7 @@ export class PartnerReconciliationService {
     deliveryId: string,
     ipAddress: string | null,
     reason: string | null,
-  ): Promise<{ id: string; status: PartnerWebhookDeliveryStatus }> {
+  ): Promise<PartnerWebhookRetryResponseDto> {
     const delivery = await this.deliveryRepository.findOne({
       where: { id: deliveryId },
     });
@@ -497,6 +502,19 @@ export class PartnerReconciliationService {
       event.partnerExchangeId,
     );
 
+    // 도메인 변경 뒤에도 옛 주소로 다시 보내지 않도록 Client의 현재 URL을 다시 읽는다.
+    const client = await this.clientRepository.findOne({
+      where: { id: delivery.partnerClientId, partnerId },
+    });
+    if (!client?.webhookUrl) {
+      throw PartnerDomainException.webhookUrlNotConfigured();
+    }
+    const previousDestinationUrl =
+      delivery.destinationUrl !== client.webhookUrl
+        ? delivery.destinationUrl
+        : null;
+
+    delivery.destinationUrl = client.webhookUrl;
     delivery.status = PartnerWebhookDeliveryStatus.PENDING;
     delivery.nextAttemptAt = new Date();
     delivery.lockedBy = null;
@@ -515,13 +533,33 @@ export class PartnerReconciliationService {
       actionType: AuditActionType.RETRY_PARTNER_WEBHOOK_DELIVERY,
       targetType: AuditTargetType.PARTNER_EXCHANGE,
       targetId: exchange.id,
-      beforeData: { deliveryId: delivery.id },
-      afterData: { deliveryId: delivery.id, status: delivery.status },
+      beforeData: {
+        deliveryId: delivery.id,
+        destinationUrl: previousDestinationUrl ?? delivery.destinationUrl,
+      },
+      afterData: {
+        deliveryId: delivery.id,
+        status: delivery.status,
+        destinationUrl: delivery.destinationUrl,
+      },
       reason: reason ?? 'admin webhook retry',
       ipAddress,
     });
 
-    return { id: delivery.id, status: delivery.status };
+    const remainingAttempts = Math.max(
+      PARTNER_WEBHOOK_DELIVERY_MAX_ATTEMPTS - delivery.attemptCount,
+      1,
+    );
+    const response = new PartnerWebhookRetryResponseDto();
+    response.id = delivery.id;
+    response.status = delivery.status;
+    response.destinationUrl = delivery.destinationUrl;
+    response.previousDestinationUrl = previousDestinationUrl;
+    response.remainingAttempts = remainingAttempts;
+    response.message = previousDestinationUrl
+      ? `Webhook 주소가 바뀌어서 새 주소로 다시 보내요. (최대 ${remainingAttempts}회 시도)`
+      : `현재 Webhook URL로 곧 다시 보내요. (최대 ${remainingAttempts}회 시도)`;
+    return response;
   }
 
   priorityOf(

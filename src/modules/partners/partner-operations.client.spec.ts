@@ -101,4 +101,55 @@ describe('PartnerOperationsClient (TQ-3 Contract)', () => {
       signOperationsRequest(secret, canonical),
     );
   });
+
+  it('키 회전 유예 중이면 같은 canonical로 이전 키 서명을 X-Brit-Signature-Previous에 함께 보낸다', async () => {
+    const rawBody = '{"exchangeId":"ex-1","operation":"CREDIT"}';
+    await client.call({
+      baseUrl: 'https://partner.example.com',
+      method: 'POST',
+      pathWithQuery: '/brit/operations',
+      rawBody,
+      signingSecret: secret,
+      keyId,
+      previousKey: { keyId: 'key-old', secret: 'old-secret' },
+    });
+
+    const [, init] = fetchMock.mock.calls[0] as [
+      string,
+      RequestInit & { headers: Record<string, string> },
+    ];
+    const headers = init.headers;
+    const canonical = buildOperationsCanonical({
+      method: 'POST',
+      pathWithQuery: '/brit/operations',
+      timestamp: headers['X-Brit-Timestamp'],
+      requestId: headers['X-Brit-Request-Id'],
+      rawBody,
+    });
+    expect(headers['X-Brit-Signature']).toBe(
+      signOperationsRequest(secret, canonical),
+    );
+    expect(headers['X-Brit-Key-Id-Previous']).toBe('key-old');
+    expect(headers['X-Brit-Signature-Previous']).toBe(
+      signOperationsRequest('old-secret', canonical),
+    );
+  });
+
+  it('이전 키가 없으면 Previous 헤더를 보내지 않는다', async () => {
+    await client.call({
+      baseUrl: 'https://partner.example.com',
+      method: 'GET',
+      pathWithQuery: '/brit/operations/ex-1',
+      rawBody: '',
+      signingSecret: secret,
+      keyId,
+      previousKey: null,
+    });
+    const [, init] = fetchMock.mock.calls[0] as [
+      string,
+      RequestInit & { headers: Record<string, string> },
+    ];
+    expect(init.headers['X-Brit-Signature-Previous']).toBeUndefined();
+    expect(init.headers['X-Brit-Key-Id-Previous']).toBeUndefined();
+  });
 });

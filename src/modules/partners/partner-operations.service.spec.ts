@@ -140,27 +140,31 @@ describe('PartnerOperationsService (TQ-3)', () => {
   }
 
   function entityRepo(store: Map<string, Row>) {
+    const query = ({
+      where,
+      order,
+    }: {
+      where: Record<string, unknown>;
+      order?: Record<string, 'ASC' | 'DESC'>;
+    }) => {
+      let rows = [...store.values()].filter((row) =>
+        Object.entries(where).every(([k, v]) => row[k] === v),
+      );
+      if (order?.createdAt === 'DESC') {
+        rows = rows.sort(
+          (a, b) =>
+            new Date(String(b.createdAt ?? 0)).getTime() -
+            new Date(String(a.createdAt ?? 0)).getTime(),
+        );
+      }
+      return rows;
+    };
     return {
-      findOne: jest.fn(
-        async ({
-          where,
-          order,
-        }: {
-          where: Record<string, unknown>;
-          order?: Record<string, 'ASC' | 'DESC'>;
-        }) => {
-          let rows = [...store.values()].filter((row) =>
-            Object.entries(where).every(([k, v]) => row[k] === v),
-          );
-          if (order?.createdAt === 'DESC') {
-            rows = rows.sort(
-              (a, b) =>
-                new Date(String(b.createdAt ?? 0)).getTime() -
-                new Date(String(a.createdAt ?? 0)).getTime(),
-            );
-          }
-          return rows[0] ?? null;
-        },
+      find: jest.fn((options: Parameters<typeof query>[0]) =>
+        Promise.resolve(query(options)),
+      ),
+      findOne: jest.fn((options: Parameters<typeof query>[0]) =>
+        Promise.resolve(query(options)[0] ?? null),
       ),
       findOneOrFail: jest.fn(async ({ where }: { where: { id: string } }) => {
         const row = store.get(where.id);

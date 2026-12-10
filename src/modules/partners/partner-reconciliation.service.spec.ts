@@ -17,6 +17,7 @@ describe('PartnerReconciliationService', () => {
     syncResult?: Record<string, unknown>;
     delivery?: Record<string, unknown> | null;
     event?: Record<string, unknown> | null;
+    client?: Record<string, unknown> | null;
   }) {
     const exchange = overrides?.exchange ?? {
       id: exchangeId,
@@ -78,6 +79,17 @@ describe('PartnerReconciliationService', () => {
     const partnerRepository = {
       findOneOrFail: jest.fn().mockResolvedValue({ id: partnerId, name: 'Shop' }),
     };
+    const clientRepository = {
+      findOne: jest.fn().mockResolvedValue(
+        overrides?.client === undefined
+          ? {
+              id: 'client-1',
+              partnerId,
+              webhookUrl: 'https://shop.example/hooks',
+            }
+          : overrides.client,
+      ),
+    };
     const operationsService = {
       syncPartnerResult: jest.fn().mockResolvedValue(
         overrides?.syncResult ?? {
@@ -114,6 +126,7 @@ describe('PartnerReconciliationService', () => {
       deliveryRepository as never,
       intentRepository as never,
       partnerRepository as never,
+      clientRepository as never,
       operationsService as never,
       chargeSettlementService as never,
       auditLogService as never,
@@ -283,6 +296,9 @@ describe('PartnerReconciliationService', () => {
       const delivery = {
         id: 'del-1',
         partnerExchangeEventId: 'event-1',
+        partnerClientId: 'client-1',
+        destinationUrl: 'https://shop.example/hooks',
+        attemptCount: 12,
         status: PartnerWebhookDeliveryStatus.FAILED,
         nextAttemptAt: new Date('2026-01-01T00:00:00.000Z'),
         lockedBy: 'worker-1',
@@ -315,6 +331,78 @@ describe('PartnerReconciliationService', () => {
           actionType: AuditActionType.RETRY_PARTNER_WEBHOOK_DELIVERY,
         }),
       );
+      expect(result.previousDestinationUrl).toBeNull();
+      expect(result.remainingAttempts).toBe(1);
+      expect(result.message).toContain('현재 Webhook URL');
+    });
+
+    it('업체가 Webhook URL을 바꿨으면 새 URL로 목적지를 고쳐 재전송한다', async () => {
+      const delivery = {
+        id: 'del-1',
+        partnerExchangeEventId: 'event-1',
+        partnerClientId: 'client-1',
+        destinationUrl: 'https://old-shop.example/hooks',
+        attemptCount: 12,
+        status: PartnerWebhookDeliveryStatus.FAILED,
+        nextAttemptAt: new Date('2026-01-01T00:00:00.000Z'),
+        lockedBy: null,
+        leaseExpiresAt: null,
+        lastError: 'HTTP_404',
+      };
+      const { service, deliveryRepository } = buildService({
+        delivery,
+        client: {
+          id: 'client-1',
+          partnerId,
+          webhookUrl: 'https://new-shop.example/hooks',
+        },
+      });
+
+      const result = await service.retryWebhookDelivery(
+        actorUserId,
+        partnerId,
+        'del-1',
+        null,
+        null,
+      );
+
+      expect(deliveryRepository.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          destinationUrl: 'https://new-shop.example/hooks',
+          status: PartnerWebhookDeliveryStatus.PENDING,
+        }),
+      );
+      expect(result.destinationUrl).toBe('https://new-shop.example/hooks');
+      expect(result.previousDestinationUrl).toBe(
+        'https://old-shop.example/hooks',
+      );
+    });
+
+    it('Client에 Webhook URL이 없으면 PARTNER_WEBHOOK_URL_NOT_CONFIGURED로 거절한다', async () => {
+      const { service, deliveryRepository } = buildService({
+        delivery: {
+          id: 'del-1',
+          partnerExchangeEventId: 'event-1',
+          partnerClientId: 'client-1',
+          destinationUrl: 'https://shop.example/hooks',
+          attemptCount: 3,
+          status: PartnerWebhookDeliveryStatus.SKIPPED,
+        },
+        client: { id: 'client-1', partnerId, webhookUrl: null },
+      });
+
+      await expect(
+        service.retryWebhookDelivery(
+          actorUserId,
+          partnerId,
+          'del-1',
+          null,
+          null,
+        ),
+      ).rejects.toMatchObject({
+        response: { code: 'PARTNER_WEBHOOK_URL_NOT_CONFIGURED' },
+      });
+      expect(deliveryRepository.save).not.toHaveBeenCalled();
     });
   });
 });

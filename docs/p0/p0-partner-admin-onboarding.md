@@ -211,6 +211,110 @@ POST   /v1/admin/partners/:partnerId/clients/:partnerClientId/revoke
 4. PUBLIC_SDK: Origin 1개 이상 필수. API Secret 없음.
 5. Scope 1개 이상 필수.
 
+### Client 수정과 도메인 이전 (2026-12-09)
+
+업체가 도메인을 옮길 때 운영자는 어드민 Client 탭 [수정]에서 허용 Origin·Webhook URL·Operations URL을 바꾼다. 바뀐 필드만 보낸다.
+
+| 바뀐 값 | 서버 동작 |
+|---|---|
+| `origins` | 새 Intent·연결 세션부터 적용. 이미 만든 Intent·세션은 생성 때 받은 `returnOrigin`으로 postMessage를 보낸다. 이전 중에는 옛·새 Origin을 함께 둔다 |
+| `webhookUrl` → 새 URL | 같은 TX에서 이 Client의 `PENDING`·`CLAIMED` Delivery `destination_url`을 새 URL로 바꾼다. `DELIVERED`·`FAILED` 기록은 그대로 둔다 |
+| `webhookUrl` → null | 대기(`PENDING`·`CLAIMED`) Delivery를 `SKIPPED`(`last_error = WEBHOOK_URL_REMOVED`)로 멈춘다 |
+| `operationsBaseUrl` | 다음 Operations 호출부터 새 주소. 진행 중 Exchange도 같다 |
+
+`PATCH /v1/admin/partners/:partnerId/clients/:partnerClientId` 응답은 Client 현재 상태 + (발급 시) 키 원문 + `changeSummary`다.
+
+```json
+{
+  "clientId": "shop_prod_ab12cd34",
+  "webhookUrl": "https://new-shop.example/hooks",
+  "apiSecretPlaintext": null,
+  "operationsSigningSecretPlaintext": null,
+  "webhookSecretPlaintext": null,
+  "changeSummary": {
+    "changedFields": ["webhookUrl", "origins"],
+    "webhookDeliveriesRedirected": 3,
+    "webhookDeliveriesSkipped": 0,
+    "issuedSecrets": [],
+    "notices": [
+      "허용 Origin을 바꿨어요. 새 충전·환전·연결 요청부터 적용되고, 이미 열린 팝업은 만들 때 받은 returnOrigin으로 결과를 보내요.",
+      "대기 중이던 Webhook 3건을 새 주소로 보내요."
+    ]
+  }
+}
+```
+
+`POST /v1/admin/partners/:partnerId/webhook-deliveries/:deliveryId/retry`는 Client의 **현재** `webhookUrl`로 목적지를 다시 잡는다. URL이 없으면 `PARTNER_WEBHOOK_URL_NOT_CONFIGURED`(400).
+
+```json
+{
+  "id": "…",
+  "status": "PENDING",
+  "destinationUrl": "https://new-shop.example/hooks",
+  "previousDestinationUrl": "https://old-shop.example/hooks",
+  "remainingAttempts": 1,
+  "message": "Webhook 주소가 바뀌어서 새 주소로 다시 보내요. (최대 1회 시도)"
+}
+```
+
+### 전환 전 점검 (2026-12-10)
+
+`GET /v1/admin/partners/:partnerId/clients/:partnerClientId/in-flight` — 읽기 전용 스냅샷. 이 Client로 끝나지 않은 머니 흐름 수를 센다.
+
+| 필드 | 세는 것 |
+|---|---|
+| `inFlightExchangeCount` | Exchange `REQUESTED`·`ASSET_LOCKED`·`PARTNER_PROCESSING` |
+| `reconciliationRequiredCount` | Exchange `RECONCILIATION_REQUIRED` |
+| `processingPaymentIntentCount` | Intent `USER_AUTHORIZED`·`PAYMENT_PROCESSING` |
+| `pendingWebhookDeliveryCount` / `failedWebhookDeliveryCount` | Delivery `PENDING`·`CLAIMED` / `FAILED` |
+
+`readyToSwitchOperations` = 위 세 Exchange·Intent 수가 모두 0. Webhook 수는 안내(`notices`)만 하고 판단에 넣지 않는다 (URL을 바꾸면 대기 Delivery가 새 주소로 옮겨 가므로). 서버는 저장을 막지 않는다 — 어드민 수정 drawer가 미리보기와 확인 창(위험 표시)으로 경고한다. 운영 절차: [`brit-admin/docs/runbook-partner-endpoint-migration.md`](../../../brit-admin/docs/runbook-partner-endpoint-migration.md).
+
+### Webhook 백필 시작점 (`webhook_enabled_at`, 2026-12-10)
+
+`partner_clients.webhook_enabled_at`(nullable)은 Webhook URL을 켠 시각이다. 생성 때 URL이 있으면 now, 수정에서 null→URL이면 now, URL→null이면 null, URL→URL이면 유지한다. 마이그레이션은 기존 URL 보유 Client를 `created_at`으로 채운다.
+
+Delivery 워커의 이벤트 백필은 `e.created_at >= c.webhook_enabled_at`인 이벤트만 Delivery로 만든다. 나중에 URL을 등록해도 과거 이벤트가 한꺼번에 나가지 않는다. 과거 건이 필요하면 업체가 거래 조회 API로 맞춘다.
+
+### 키 회전 유예 (2026-12-10)
+
+API Secret·Webhook Secret·Operations 서명 키를 회전해도 이전 키를 바로 `REVOKED`로 바꾸지 않는다. 이전 ACTIVE 키에 `expires_at = now + 24h`(`PARTNER_SECRET_ROTATION_GRACE_MS`)를 건다.
+
+- 이미 유예 중인 키는 더 늦추지 않는다. 유예가 지난 키는 다음 회전 때 `REVOKED`로 정리한다.
+- "쓸 수 있는 키" = `status = ACTIVE` 그리고 (`expires_at IS NULL` 또는 `expires_at > now`). Partner API 인증 가드와 서명 키 로더(`utils/partner-signing-keys.util.ts`)가 같은 규칙을 쓴다.
+- Webhook·Operations 요청은 가장 최근 키로 `X-Brit-Signature`·`X-Brit-Key-Id`를 만든다. 유예 중인 직전 키가 있으면 `X-Brit-Signature-Previous`·`X-Brit-Key-Id-Previous`를 함께 보낸다. 업체 검증기는 둘 중 하나만 맞으면 통과시킨다.
+- Client 폐기(`revoke`)는 유예 없이 모든 키를 즉시 `REVOKED`로 바꾼다.
+- 발급·회전 응답의 `previousKeyExpiresAt`(ISO)은 이전 키가 끝나는 시각이다. 이전 키가 없으면 null이다.
+
+### Webhook 전송 규칙과 테스트 전송 (2026-12-10)
+
+- 리다이렉트(3xx)는 따라가지 않는다. `lastError = WEBHOOK_REDIRECT_NOT_ALLOWED:HTTP_301->{Location}`으로 재시도 대상이 된다.
+- 보내기 직전에 `assertSafeWebhookUrl`로 URL을 다시 검사한다. 통과하지 못하면 Delivery를 `SKIPPED`(`WEBHOOK_URL_UNSAFE:…`)로 멈춘다. 운영자가 URL을 고친 뒤 재전송한다.
+- 테스트 전송: `POST /v1/admin/partners/:partnerId/clients/:partnerClientId/webhook-test` · `POST /v1/partner/clients/:partnerClientId/webhook-test`(포털 OWNER). 현재 Webhook URL로 `{ eventId, event: "WEBHOOK_TEST", test: true, clientId, sentAt }`를 실제와 같은 서명으로 한 번 보낸다. Delivery·원장은 바뀌지 않는다.
+
+```json
+{
+  "ok": false,
+  "eventId": "…",
+  "destinationUrl": "https://shop.example/hooks",
+  "httpStatus": 301,
+  "durationMs": 84,
+  "keyId": "…",
+  "sentPreviousSignature": false,
+  "errorCode": "WEBHOOK_REDIRECT_NOT_ALLOWED",
+  "responseSnippet": null,
+  "message": "업체 서버가 https://www.shop.example/hooks로 리다이렉트했어요(301). 리다이렉트는 따라가지 않으니 알림 URL을 최종 주소로 바꿔 주세요."
+}
+```
+
+### 운영 환경변수 부팅 검사
+
+`NODE_ENV=production`이면 `ConfigModule` `validate`(`common/utils/deployment-env.util.ts`)가 아래를 검사하고, 어기면 서버가 뜨지 않는다. 개발 환경은 localhost 기본값을 그대로 쓴다.
+
+- `CORS_ORIGINS` 필수. origin만(경로·끝 슬래시 금지), 로컬 주소 금지
+- `BRIT_EMBED_BASE_URL` 필수. https, 로컬 주소 금지
+- `BRIT_EMBED_BASE_URL`의 origin이 `CORS_ORIGINS`에 있어야 한다 (Embed 팝업의 API 호출이 CORS로 막히지 않게)
+
 ---
 
 ## 4. 관리자 화면 필드
@@ -221,7 +325,7 @@ POST   /v1/admin/partners/:partnerId/clients/:partnerClientId/revoke
 | 등록/수정 | code(등록만), name, contactName, contactPhone, contactEmail, contactTelegram, memo, reason |
 | 상세 | 위 + 상태 액션(중지/재개/종료) |
 | 담당자 탭 | loginId, nickname/실명, role, status, joinedAt · 연결/재배정/역할변경/해제 |
-| Client 탭 | clientId, environment, clientType, status, scopes · 발급/Secret회전/폐기 |
+| Client 탭 | clientId, environment, clientType, status, scopes · 발급/수정(Origin·Webhook·처리 방식·Operations URL·서명 키 재발급)/Secret회전/폐기 |
 
 검색: 업체 code·name·담당자 연락처. 담당자 연결 시 사용자 loginId·전화 검색(기존 users 검색 패턴 재사용).
 
@@ -246,6 +350,8 @@ POST   /v1/admin/partners/:partnerId/clients/:partnerClientId/revoke
 | PARTNER_CLIENT_SECRET_NOT_APPLICABLE | SERVER만 Secret |
 | PARTNER_CLIENT_SCOPES_REQUIRED | Scope 필요 |
 | PARTNER_CLIENT_ORIGINS_REQUIRED | PUBLIC_SDK Origin 필요 |
+| PARTNER_WEBHOOK_URL_NOT_CONFIGURED | Webhook URL 없는 Client의 Delivery 재전송·테스트 전송 |
+| PARTNER_WEBHOOK_SECRET_MISSING | 쓸 수 있는 Webhook 서명 키 없음 (테스트 전송) |
 
 ---
 

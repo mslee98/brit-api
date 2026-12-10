@@ -26,6 +26,7 @@ import { UserPartnerLinkEntity } from './infrastructure/entities/user-partner-li
 import { PartnerChargeSettlementService } from './partner-charge-settlement.service';
 import { PartnerOperationsClient } from './partner-operations.client';
 import { hashOperationsRequestBody } from './utils/partner-operations-hmac.util';
+import { loadPartnerSigningKeys } from './utils/partner-signing-keys.util';
 import {
   assertSafeOperationsBaseUrl,
   operationsCreditPath,
@@ -232,31 +233,24 @@ export class PartnerOperationsService {
         };
       }
 
-      const secret = await manager
-        .getRepository(PartnerClientSecretEntity)
-        .findOne({
-          where: {
-            partnerClientId: client.id,
-            secretType: PartnerClientSecretType.OPERATIONS_SIGNING_SECRET,
-            status: PartnerClientSecretStatus.ACTIVE,
-          },
-          order: { createdAt: 'DESC' },
-        });
-      if (!secret?.secretEncrypted) {
+      // 회전 유예 중이면 직전 키로도 병행 서명한다.
+      const signingKeys = await loadPartnerSigningKeys(
+        manager.getRepository(PartnerClientSecretEntity),
+        {
+          partnerClientId: client.id,
+          secretType: PartnerClientSecretType.OPERATIONS_SIGNING_SECRET,
+          encryptionKey: this.configService.getOrThrow<string>(
+            'ACCOUNT_ENCRYPTION_KEY',
+          ),
+        },
+      );
+      if (!signingKeys) {
         return {
           kind: 'skip' as const,
           exchange,
           reason: 'OPERATIONS_SECRET_MISSING',
         };
       }
-
-      const encryptionKey = this.configService.getOrThrow<string>(
-        'ACCOUNT_ENCRYPTION_KEY',
-      );
-      const signingSecret = decryptAccountNumber(
-        secret.secretEncrypted,
-        encryptionKey,
-      );
 
       const link = await manager.getRepository(UserPartnerLinkEntity).findOne({
         where: { id: exchange.userPartnerLinkId },
@@ -316,8 +310,7 @@ export class PartnerOperationsService {
         baseUrl,
         pathWithQuery: operationsCreditPath(),
         rawBody,
-        signingSecret,
-        keyId: secret.id,
+        signingKeys,
         attemptType,
       };
     });
@@ -338,8 +331,9 @@ export class PartnerOperationsService {
       method: 'POST',
       pathWithQuery: prepared.pathWithQuery,
       rawBody: prepared.rawBody,
-      signingSecret: prepared.signingSecret,
-      keyId: prepared.keyId,
+      signingSecret: prepared.signingKeys.current.secret,
+      keyId: prepared.signingKeys.current.keyId,
+      previousKey: prepared.signingKeys.previous,
     });
 
     await this.persistCallOutcome({
@@ -387,25 +381,16 @@ export class PartnerOperationsService {
       .toString()
       .replace(/\/$/, '');
 
-    const secret = await this.secretRepository.findOne({
-      where: {
-        partnerClientId: client.id,
-        secretType: PartnerClientSecretType.OPERATIONS_SIGNING_SECRET,
-        status: PartnerClientSecretStatus.ACTIVE,
-      },
-      order: { createdAt: 'DESC' },
+    const signingKeys = await loadPartnerSigningKeys(this.secretRepository, {
+      partnerClientId: client.id,
+      secretType: PartnerClientSecretType.OPERATIONS_SIGNING_SECRET,
+      encryptionKey: this.configService.getOrThrow<string>(
+        'ACCOUNT_ENCRYPTION_KEY',
+      ),
     });
-    if (!secret?.secretEncrypted) {
+    if (!signingKeys) {
       throw PartnerDomainException.operationsNotConfigured();
     }
-
-    const encryptionKey = this.configService.getOrThrow<string>(
-      'ACCOUNT_ENCRYPTION_KEY',
-    );
-    const signingSecret = decryptAccountNumber(
-      secret.secretEncrypted,
-      encryptionKey,
-    );
 
     const pathWithQuery = operationsStatusPath(exchange.id);
     const preparedAttempt = await this.dataSource.transaction(async (manager) => {
@@ -436,8 +421,9 @@ export class PartnerOperationsService {
       method: 'GET',
       pathWithQuery,
       rawBody: '',
-      signingSecret,
-      keyId: secret.id,
+      signingSecret: signingKeys.current.secret,
+      keyId: signingKeys.current.keyId,
+      previousKey: signingKeys.previous,
     });
 
     await this.persistCallOutcome({

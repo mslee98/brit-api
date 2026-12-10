@@ -2,6 +2,10 @@ import { Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 
 import {
+  BRIT_PREVIOUS_KEY_ID_HEADER,
+  BRIT_PREVIOUS_SIGNATURE_HEADER,
+} from './domain/constants/partner-secret-rotation.constants';
+import {
   buildOperationsCanonical,
   signOperationsRequest,
 } from './utils/partner-operations-hmac.util';
@@ -14,6 +18,8 @@ export type PartnerOperationsCallInput = {
   rawBody: string;
   signingSecret: string;
   keyId: string;
+  /** 키 회전 유예 중인 직전 키. 있으면 이전 키 서명도 함께 보낸다. */
+  previousKey?: { keyId: string; secret: string } | null;
   timeoutMs?: number;
 };
 
@@ -76,6 +82,15 @@ export class PartnerOperationsClient {
       rawBody: input.rawBody,
     });
     const signature = signOperationsRequest(input.signingSecret, canonical);
+    const previousHeaders: Record<string, string> = input.previousKey
+      ? {
+          [BRIT_PREVIOUS_KEY_ID_HEADER]: input.previousKey.keyId,
+          [BRIT_PREVIOUS_SIGNATURE_HEADER]: signOperationsRequest(
+            input.previousKey.secret,
+            canonical,
+          ),
+        }
+      : {};
     const url = `${input.baseUrl.replace(/\/$/, '')}${input.pathWithQuery}`;
     const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
@@ -92,6 +107,7 @@ export class PartnerOperationsClient {
           [TIMESTAMP_HEADER]: timestamp,
           [REQUEST_ID_HEADER]: requestId,
           [SIGNATURE_HEADER]: signature,
+          ...previousHeaders,
         },
         body: input.method === 'GET' ? undefined : input.rawBody,
         signal: controller.signal,

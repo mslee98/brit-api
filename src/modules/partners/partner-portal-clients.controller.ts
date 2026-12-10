@@ -10,7 +10,12 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import {
+  ApiBearerAuth,
+  ApiOkResponse,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
 import type { Request } from 'express';
 
 import { resolveClientIp } from '../../common/utils/client-ip.util';
@@ -19,6 +24,7 @@ import {
   CreatePortalPartnerClientDto,
   UpdatePortalPartnerClientDto,
 } from './dto/portal-partner-client.dto';
+import { PartnerWebhookTestResponseDto } from './dto/partner-client-response.dto';
 import {
   PartnerMemberGuard,
   type PartnerPortalRequest,
@@ -87,6 +93,24 @@ export class PartnerPortalClientsController {
       toActor(req),
       partnerClientId,
       resolveClientIp(req),
+    );
+  }
+
+  @Post(':partnerClientId/webhook-test')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Webhook 테스트 전송 (OWNER, 진단용 · 원장 불변)',
+    description:
+      '서명한 WEBHOOK_TEST 이벤트를 현재 Webhook URL로 한 번 보낸다. 업체 서버 응답·서명 검증 결과를 message로 설명한다.',
+  })
+  @ApiOkResponse({ type: PartnerWebhookTestResponseDto })
+  testWebhook(
+    @Req() req: PortalHttpRequest,
+    @Param('partnerClientId', ParseUUIDPipe) partnerClientId: string,
+  ) {
+    return this.partnerClientsService.sendPortalTestWebhook(
+      toActor(req),
+      partnerClientId,
     );
   }
 }
