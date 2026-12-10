@@ -3,7 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { Interval } from '@nestjs/schedule';
 import { hostname } from 'os';
 import { randomUUID } from 'crypto';
-import { DataSource } from 'typeorm';
+import { DataSource, In } from 'typeorm';
 
 import {
   PARTNER_EXCHANGE_JOB_BATCH_SIZE,
@@ -15,6 +15,7 @@ import { PartnerExchangeAttemptType } from './domain/enums/partner-exchange-atte
 import { PartnerExchangeJobStatus } from './domain/enums/partner-exchange-job-status.enum';
 import { PartnerExchangeJobType } from './domain/enums/partner-exchange-job-type.enum';
 import { PartnerExchangeStatus } from './domain/enums/partner-exchange-status.enum';
+import { PartnerExchangeType } from './domain/enums/partner-exchange-type.enum';
 import { PartnerExternalResultStatus } from './domain/enums/partner-external-result-status.enum';
 import { PartnerExchangeAttemptEntity } from './infrastructure/entities/partner-exchange-attempt.entity';
 import { PartnerExchangeEntity } from './infrastructure/entities/partner-exchange.entity';
@@ -44,6 +45,33 @@ type PartnerExchangeJobOutcome = {
   skipped?: boolean;
   skipReason?: string | null;
 };
+
+type MutationJobType =
+  PartnerExchangeJobType.CREDIT | PartnerExchangeJobType.DEBIT;
+
+/** 업체에 보낼 변경 호출은 job 종류가 아니라 거래 종류로 정한다 (CHARGE=CREDIT, REDEEM=DEBIT). */
+export function mutationJobTypeFor(
+  exchangeType: PartnerExchangeType,
+): MutationJobType {
+  return exchangeType === PartnerExchangeType.REDEEM
+    ? PartnerExchangeJobType.DEBIT
+    : PartnerExchangeJobType.CREDIT;
+}
+
+/** job이 CREDIT/DEBIT 라벨을 달고 있는데 거래 종류와 어긋나면 데이터 이상이다. */
+function hasMutationTypeMismatch(
+  job: PartnerExchangeJobEntity,
+  exchange: PartnerExchangeEntity,
+): boolean {
+  const isMutationJob =
+    job.jobType === PartnerExchangeJobType.CREDIT ||
+    job.jobType === PartnerExchangeJobType.DEBIT;
+  return (
+    isMutationJob && job.jobType !== mutationJobTypeFor(exchange.exchangeType)
+  );
+}
+
+export const JOB_TYPE_MISMATCH_ERROR = 'JOB_TYPE_MISMATCH';
 
 /**
  * B4-4: 지급 Outbox Worker.
@@ -210,62 +238,45 @@ export class PartnerExchangeJobsWorker {
       const fresh = await this.dataSource
         .getRepository(PartnerExchangeEntity)
         .findOneOrFail({ where: { id: exchange.id } });
-      await this.finishAfterOutcome(item, {
-        status: fresh.status,
-        externalResultStatus: fresh.externalResultStatus,
-        settledStatus: settled?.status ?? null,
-      });
+      await this.finishAfterOutcome(
+        item,
+        {
+          status: fresh.status,
+          externalResultStatus: fresh.externalResultStatus,
+          settledStatus: settled?.status ?? null,
+        },
+        exchange.exchangeType,
+      );
       return;
     }
 
-    const mutationAttemptType =
-      item.job.jobType === PartnerExchangeJobType.DEBIT
-        ? PartnerExchangeAttemptType.DEBIT
-        : PartnerExchangeAttemptType.CREDIT;
-
-    const mutationAttempts = await this.dataSource
+    // CREDIT·DEBIT 어느 쪽이든 한 번이라도 보낸 기록이 있으면 결과를 모르는 상태다 — STATUS만 한다.
+    const mutationAttemptCount = await this.dataSource
       .getRepository(PartnerExchangeAttemptEntity)
-      .find({
+      .count({
         where: {
           partnerExchangeId: exchange.id,
-          attemptType: mutationAttemptType,
+          attemptType: In([
+            PartnerExchangeAttemptType.CREDIT,
+            PartnerExchangeAttemptType.DEBIT,
+          ]),
         },
-        order: { attemptNo: 'ASC' },
       });
 
-    const action = this.decideAction(
-      exchange,
-      mutationAttempts,
-      item.job,
-    );
+    const action = this.decideAction(exchange, mutationAttemptCount, item.job);
     let outcome: PartnerExchangeJobOutcome = {
       status: exchange.status,
       externalResultStatus: exchange.externalResultStatus,
       settledStatus: null,
     };
 
-    if (action === 'CREDIT') {
-      const result = await this.operationsService.startPartnerCredit(
-        exchange.id,
-      );
-      outcome = {
-        status: result.status,
-        externalResultStatus: result.externalResultStatus,
-        settledStatus: result.settledStatus ?? null,
-        skipped: result.skipped,
-        skipReason: result.skipReason,
-      };
-    } else if (action === 'DEBIT') {
-      const result = await this.operationsService.startPartnerDebit(
-        exchange.id,
-      );
-      outcome = {
-        status: result.status,
-        externalResultStatus: result.externalResultStatus,
-        settledStatus: result.settledStatus ?? null,
-        skipped: result.skipped,
-        skipReason: result.skipReason,
-      };
+    if (action === 'MISMATCH') {
+      await this.stopForJobTypeMismatch(item, exchange);
+      return;
+    }
+
+    if (action === 'MUTATION') {
+      outcome = await this.startMutation(exchange);
     } else if (action === 'STATUS') {
       const result = await this.operationsService.syncPartnerResult(
         exchange.id,
@@ -284,33 +295,53 @@ export class PartnerExchangeJobsWorker {
         outcome.externalResultStatus ===
           PartnerExternalResultStatus.NOT_REQUESTED
       ) {
-        if (item.job.jobType === PartnerExchangeJobType.DEBIT) {
-          const debit = await this.operationsService.startPartnerDebit(
-            exchange.id,
-          );
-          outcome = {
-            status: debit.status,
-            externalResultStatus: debit.externalResultStatus,
-            settledStatus: debit.settledStatus ?? null,
-            skipped: debit.skipped,
-            skipReason: debit.skipReason,
-          };
-        } else if (item.job.jobType === PartnerExchangeJobType.CREDIT) {
-          const credit = await this.operationsService.startPartnerCredit(
-            exchange.id,
-          );
-          outcome = {
-            status: credit.status,
-            externalResultStatus: credit.externalResultStatus,
-            settledStatus: credit.settledStatus ?? null,
-            skipped: credit.skipped,
-            skipReason: credit.skipReason,
-          };
-        }
+        outcome = await this.startMutation(exchange);
       }
     }
 
-    await this.finishAfterOutcome(item, outcome);
+    await this.finishAfterOutcome(item, outcome, exchange.exchangeType);
+  }
+
+  /** 거래 종류에 맞는 변경 호출 한 번. 실행권(행 잠금·상태 조건)은 Operations 서비스가 다시 검사한다. */
+  private async startMutation(
+    exchange: PartnerExchangeEntity,
+  ): Promise<PartnerExchangeJobOutcome> {
+    const result =
+      mutationJobTypeFor(exchange.exchangeType) === PartnerExchangeJobType.DEBIT
+        ? await this.operationsService.startPartnerDebit(exchange.id)
+        : await this.operationsService.startPartnerCredit(exchange.id);
+    return {
+      status: result.status,
+      externalResultStatus: result.externalResultStatus,
+      settledStatus: result.settledStatus ?? null,
+      skipped: result.skipped,
+      skipReason: result.skipReason,
+    };
+  }
+
+  /**
+   * job 라벨(CREDIT/DEBIT)과 거래 종류가 어긋남 — 어느 쪽도 호출하지 않는다.
+   * job은 멈추고(FAILED) 거래는 운영 확인(RECONCILIATION_REQUIRED)으로 넘긴다.
+   */
+  private async stopForJobTypeMismatch(
+    item: ClaimedJob,
+    exchange: PartnerExchangeEntity,
+  ): Promise<void> {
+    this.logger.error(
+      `exchange job type mismatch job=${item.job.id} jobType=${item.job.jobType} exchange=${exchange.id} exchangeType=${exchange.exchangeType}`,
+    );
+    await this.markReconRequired(exchange.id);
+    await this.jobsService.reschedule(
+      item.job.id,
+      item.lockedBy,
+      item.fenceToken,
+      {
+        jobType: item.job.jobType,
+        status: PartnerExchangeJobStatus.FAILED,
+        delayMs: 0,
+        lastErrorCode: JOB_TYPE_MISMATCH_ERROR,
+      },
+    );
   }
 
   /** 긴급중단 OFF면 PAUSED job을 PENDING으로 복귀 (STATUS_SYNC 루프 없음) */
@@ -335,32 +366,29 @@ export class PartnerExchangeJobsWorker {
 
   private decideAction(
     exchange: PartnerExchangeEntity,
-    mutationAttempts: PartnerExchangeAttemptEntity[],
+    mutationAttemptCount: number,
     job: PartnerExchangeJobEntity,
-  ): 'CREDIT' | 'DEBIT' | 'STATUS' {
+  ): 'MUTATION' | 'STATUS' | 'MISMATCH' {
     if (
       exchange.status === PartnerExchangeStatus.RECONCILIATION_REQUIRED ||
-      job.status === PartnerExchangeJobStatus.MANUAL_REVIEW ||
-      job.jobType === PartnerExchangeJobType.STATUS_SYNC ||
-      job.jobType === PartnerExchangeJobType.SETTLE
+      job.status === PartnerExchangeJobStatus.MANUAL_REVIEW
     ) {
       return 'STATUS';
     }
 
-    if (mutationAttempts.length === 0) {
-      if (
-        exchange.status === PartnerExchangeStatus.ASSET_LOCKED &&
-        exchange.externalResultStatus ===
-          PartnerExternalResultStatus.NOT_REQUESTED
-      ) {
-        if (job.jobType === PartnerExchangeJobType.DEBIT) {
-          return 'DEBIT';
-        }
-        if (job.jobType === PartnerExchangeJobType.CREDIT) {
-          return 'CREDIT';
-        }
-      }
-      return 'STATUS';
+    if (hasMutationTypeMismatch(job, exchange)) {
+      return 'MISMATCH';
+    }
+
+    // 한 번도 보내지 않았고 아직 요청 전이면 job 종류(STATUS_SYNC 포함)와 상관없이 변경 호출부터.
+    // STATUS를 먼저 부르면 Exchange가 PARTNER_PROCESSING으로 넘어가 변경 호출 기회를 잃는다.
+    if (
+      mutationAttemptCount === 0 &&
+      exchange.status === PartnerExchangeStatus.ASSET_LOCKED &&
+      exchange.externalResultStatus ===
+        PartnerExternalResultStatus.NOT_REQUESTED
+    ) {
+      return 'MUTATION';
     }
 
     // Attempt REQUESTED만으로 호출 여부를 단정하지 않음 → STATUS 우선
@@ -370,6 +398,7 @@ export class PartnerExchangeJobsWorker {
   private async finishAfterOutcome(
     item: ClaimedJob,
     outcome: PartnerExchangeJobOutcome,
+    exchangeType: PartnerExchangeType,
   ): Promise<void> {
     const terminalExchange =
       outcome.status === PartnerExchangeStatus.COMPLETED ||
@@ -391,10 +420,7 @@ export class PartnerExchangeJobsWorker {
       outcome.skipped &&
       outcome.skipReason === OUTBOUND_MUTATION_PAUSED_REASON
     ) {
-      const mutationType =
-        item.job.jobType === PartnerExchangeJobType.DEBIT
-          ? PartnerExchangeJobType.DEBIT
-          : PartnerExchangeJobType.CREDIT;
+      const mutationType = mutationJobTypeFor(exchangeType);
       await this.jobsService.reschedule(
         item.job.id,
         item.lockedBy,
@@ -433,23 +459,7 @@ export class PartnerExchangeJobsWorker {
       !isTerminalExternalResult(outcome.externalResultStatus);
 
     if (needsRecon) {
-      const updateResult = await this.dataSource
-        .getRepository(PartnerExchangeEntity)
-        .createQueryBuilder()
-        .update(PartnerExchangeEntity)
-        .set({ status: PartnerExchangeStatus.RECONCILIATION_REQUIRED })
-        .where('id = :id', { id: item.job.partnerExchangeId })
-        .andWhere('status IN (:...statuses)', {
-          statuses: [
-            PartnerExchangeStatus.ASSET_LOCKED,
-            PartnerExchangeStatus.PARTNER_PROCESSING,
-          ],
-        })
-        .execute();
-
-      if ((updateResult.affected ?? 0) > 0) {
-        await this.notifyReconRequired(item.job.partnerExchangeId);
-      }
+      await this.markReconRequired(item.job.partnerExchangeId);
 
       await this.jobsService.reschedule(
         item.job.id,
@@ -476,6 +486,27 @@ export class PartnerExchangeJobsWorker {
         lastErrorCode: this.errorCodeFor(outcome.externalResultStatus),
       },
     );
+  }
+
+  /** 진행 중 거래만 RECONCILIATION_REQUIRED로 올리고, 실제로 바뀌었을 때만 관리자에게 알린다. */
+  private async markReconRequired(exchangeId: string): Promise<void> {
+    const updateResult = await this.dataSource
+      .getRepository(PartnerExchangeEntity)
+      .createQueryBuilder()
+      .update(PartnerExchangeEntity)
+      .set({ status: PartnerExchangeStatus.RECONCILIATION_REQUIRED })
+      .where('id = :id', { id: exchangeId })
+      .andWhere('status IN (:...statuses)', {
+        statuses: [
+          PartnerExchangeStatus.ASSET_LOCKED,
+          PartnerExchangeStatus.PARTNER_PROCESSING,
+        ],
+      })
+      .execute();
+
+    if ((updateResult.affected ?? 0) > 0) {
+      await this.notifyReconRequired(exchangeId);
+    }
   }
 
   private async notifyReconRequired(exchangeId: string): Promise<void> {
