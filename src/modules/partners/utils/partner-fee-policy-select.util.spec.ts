@@ -1,5 +1,4 @@
 import { FeeRoundingRule } from '../domain/enums/fee-rounding-rule.enum';
-import { FeeSettlementCycle } from '../domain/enums/fee-settlement-cycle.enum';
 import { PartnerFeeTarget } from '../domain/enums/partner-fee-target.enum';
 import { PartnerFeePolicyEntity } from '../infrastructure/entities/partner-fee-policy.entity';
 import { selectApplicableFeePolicy } from './partner-fee-policy-select.util';
@@ -15,9 +14,6 @@ function policy(
     feeRateBps: 70,
     fixedFeeAmount: '0',
     roundingRule: FeeRoundingRule.FLOOR,
-    settlementCycle: FeeSettlementCycle.WEEKLY,
-    settlementWeekday: 1,
-    paymentDueDays: 3,
     effectiveFrom: new Date(),
     effectiveTo: null,
     isActive: true,

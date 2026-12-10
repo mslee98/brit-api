@@ -7,7 +7,6 @@ import { CoinWalletStatus } from '../../../src/modules/coins/domain/enums/coin-w
 import { UserCoinLotEntity } from '../../../src/modules/coins/infrastructure/entities/user-coin-lot.entity';
 import { UserCoinWalletEntity } from '../../../src/modules/coins/infrastructure/entities/user-coin-wallet.entity';
 import { FeeRoundingRule } from '../../../src/modules/partners/domain/enums/fee-rounding-rule.enum';
-import { FeeSettlementCycle } from '../../../src/modules/partners/domain/enums/fee-settlement-cycle.enum';
 import { PartnerClientEnvironment } from '../../../src/modules/partners/domain/enums/partner-client-environment.enum';
 import { PartnerClientProcessingModel } from '../../../src/modules/partners/domain/enums/partner-client-processing-model.enum';
 import { PartnerClientScopeCode } from '../../../src/modules/partners/domain/enums/partner-client-scope-code.enum';
@@ -263,9 +262,6 @@ async function seedFeePolicy(
       feeRateBps: 0,
       fixedFeeAmount: '0',
       roundingRule: FeeRoundingRule.FLOOR,
-      settlementCycle: FeeSettlementCycle.WEEKLY,
-      settlementWeekday: 1,
-      paymentDueDays: 3,
       effectiveFrom: new Date('2020-01-01T00:00:00.000Z'),
       effectiveTo: null,
       isActive: true,

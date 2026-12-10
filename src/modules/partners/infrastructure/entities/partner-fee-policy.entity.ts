@@ -11,7 +11,6 @@ import {
 
 import { UserEntity } from '../../../users/infrastructure/entities/user.entity';
 import { FeeRoundingRule } from '../../domain/enums/fee-rounding-rule.enum';
-import { FeeSettlementCycle } from '../../domain/enums/fee-settlement-cycle.enum';
 import { PartnerFeeTarget } from '../../domain/enums/partner-fee-target.enum';
 import { PartnerEntity } from './partner.entity';
 
@@ -51,20 +50,6 @@ export class PartnerFeePolicyEntity {
     default: FeeRoundingRule.FLOOR,
   })
   roundingRule!: FeeRoundingRule;
-
-  @Column({
-    type: 'varchar',
-    length: 20,
-    name: 'settlement_cycle',
-    default: FeeSettlementCycle.WEEKLY,
-  })
-  settlementCycle!: FeeSettlementCycle;
-
-  @Column({ type: 'smallint', name: 'settlement_weekday', nullable: true })
-  settlementWeekday!: number | null;
-
-  @Column({ type: 'smallint', name: 'payment_due_days', default: 3 })
-  paymentDueDays!: number;
 
   @Column({ type: 'timestamptz', name: 'effective_from' })
   effectiveFrom!: Date;

@@ -8,7 +8,6 @@ import { CoinSourceType } from '../coins/domain/enums/coin-source-type.enum';
 import { UserStatus } from '../users/domain/enums/user-status.enum';
 import { UserService } from '../users/user.service';
 import { FeeRoundingRule } from './domain/enums/fee-rounding-rule.enum';
-import { FeeSettlementCycle } from './domain/enums/fee-settlement-cycle.enum';
 import { PartnerCoinLedgerEntryType } from './domain/enums/partner-coin-ledger-entry-type.enum';
 import { PartnerExchangeStatus } from './domain/enums/partner-exchange-status.enum';
 import { PartnerExchangeType } from './domain/enums/partner-exchange-type.enum';
@@ -110,9 +109,6 @@ describe('PartnerExchangeService flow', () => {
       feeRateBps: 70,
       fixedFeeAmount: '0',
       roundingRule: FeeRoundingRule.FLOOR,
-      settlementCycle: FeeSettlementCycle.WEEKLY,
-      settlementWeekday: 1,
-      paymentDueDays: 3,
       effectiveFrom: new Date('2020-01-01T00:00:00.000Z'),
       effectiveTo: null,
       isActive: true,

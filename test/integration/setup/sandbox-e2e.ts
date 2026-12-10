@@ -27,7 +27,6 @@ import { UserCoinLotEntity } from '../../../src/modules/coins/infrastructure/ent
 import { UserCoinWalletEntity } from '../../../src/modules/coins/infrastructure/entities/user-coin-wallet.entity';
 import { NotificationService } from '../../../src/modules/notifications/notification.service';
 import { FeeRoundingRule } from '../../../src/modules/partners/domain/enums/fee-rounding-rule.enum';
-import { FeeSettlementCycle } from '../../../src/modules/partners/domain/enums/fee-settlement-cycle.enum';
 import { PartnerClientSecretStatus } from '../../../src/modules/partners/domain/enums/partner-client-secret-status.enum';
 import { PartnerClientSecretType } from '../../../src/modules/partners/domain/enums/partner-client-secret-type.enum';
 import { PartnerFeeTarget } from '../../../src/modules/partners/domain/enums/partner-fee-target.enum';
@@ -280,9 +279,6 @@ export async function seedSandboxPartner(
         feeRateBps: 0,
         fixedFeeAmount: '0',
         roundingRule: FeeRoundingRule.FLOOR,
-        settlementCycle: FeeSettlementCycle.WEEKLY,
-        settlementWeekday: 1,
-        paymentDueDays: 3,
         effectiveFrom: new Date('2020-01-01T00:00:00.000Z'),
         effectiveTo: null,
         isActive: true,

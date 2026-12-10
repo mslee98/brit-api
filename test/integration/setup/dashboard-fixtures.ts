@@ -2,7 +2,6 @@ import { randomUUID } from 'crypto';
 import { DataSource } from 'typeorm';
 
 import { FeeRoundingRule } from '../../../src/modules/partners/domain/enums/fee-rounding-rule.enum';
-import { FeeSettlementCycle } from '../../../src/modules/partners/domain/enums/fee-settlement-cycle.enum';
 import { PartnerExchangeStatus } from '../../../src/modules/partners/domain/enums/partner-exchange-status.enum';
 import { PartnerExchangeType } from '../../../src/modules/partners/domain/enums/partner-exchange-type.enum';
 import { PartnerFeeAccrualStatus } from '../../../src/modules/partners/domain/enums/partner-fee-accrual-status.enum';
@@ -32,9 +31,6 @@ export async function seedDashboardPolicy(
       feeRateBps: input.feeRateBps,
       fixedFeeAmount: '0',
       roundingRule: FeeRoundingRule.FLOOR,
-      settlementCycle: FeeSettlementCycle.WEEKLY,
-      settlementWeekday: 1,
-      paymentDueDays: 3,
       effectiveFrom: new Date(input.effectiveFrom),
       effectiveTo: input.effectiveTo ? new Date(input.effectiveTo) : null,
       isActive: input.isActive ?? true,

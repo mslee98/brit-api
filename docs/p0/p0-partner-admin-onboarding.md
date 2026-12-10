@@ -118,7 +118,7 @@ Admin 준비: `POST .../assets`, `POST .../user-links`, 해제 `POST .../user-li
 | POST | `settlement-deposits/:depositId/cancel` · `/refunds` | SYS_ADMIN |
 | POST | `settlement-allocations/:allocationId/cancel` | SYS_ADMIN |
 
-**수수료 정책 정산 필드**: `settlement_cycle`·`settlement_weekday`·`payment_due_days`는 Deprecated. 마이그레이션 `1753710000000-AddPartnerSettlements`가 값을 업체 정산 정책으로 옮겼고, API 요청·응답에서는 빠졌다. 참조를 다 걷어낸 뒤 컬럼을 제거한다. 포털 업체 정산 화면은 후속이다.
+**수수료 정책 정산 필드 제거**: `settlement_cycle`·`settlement_weekday`·`payment_due_days`는 `1753710000000-AddPartnerSettlements`가 값을 업체 정산 정책으로 옮긴 뒤 `1753720000000-DropFeePolicySettlementColumns`에서 지웠다(down은 지금 정산 정책 값으로 되살림). 수수료 정책 API 요청·응답에도 없다. 포털 업체 정산 화면은 후속이다.
 사용자 연결은 POL-LINK-001(업체별 1:1, 해제 이력 보존): 같은 업체 다른 키 → `PARTNER_USER_ALREADY_LINKED`, 타 사용자 키 → `PARTNER_USER_LINK_ALREADY_EXISTS`. 정책 SoT `brit-front/docs/domains/merchant.md` §5.1.  
 CHARGE/REDEEM: `POST /v1/partner/exchanges/charge|redeem` (Client Secret + scope, 업체 ACTIVE).  
 멱등: `(partner_id, idempotency_key)` unique (업체 스코프). Sandbox 동기 경로는 중간 상태 row를 여러 번 저장하지 않고 COMPLETED로 확정.  
@@ -457,5 +457,5 @@ Sandbox는 출시 플래그만 우회. Hold 완료 건은 출시 OFF여도 Gate3
 - [x] idempotency partner-scope + Partners/Members 단위 테스트
 - [x] Production 게이트 util (§8.9 · TQ-0 · Gate3 출시/긴급중단 분리)
 - [x] 업체 정산 정책·정산서·입금 (AD-7 B, `1753710000000-AddPartnerSettlements`)
-- [ ] 수수료 정책 정산 컬럼 제거 (Deprecated 2단계)
+- [x] 수수료 정책 정산 컬럼 제거 (`1753720000000-DropFeePolicySettlementColumns`)
 - [ ] 포털 정산 화면·체인/은행 API 연동 (후속)

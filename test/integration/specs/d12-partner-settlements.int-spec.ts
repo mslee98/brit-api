@@ -623,47 +623,73 @@ describe('D12 업체 정산 (실제 SQL)', () => {
       policyInput(PartnerFeeTarget.REDEEM, '2026-03-01T00:00:00.000Z'),
     );
 
-    await ds.query(
-      `UPDATE partner_fee_policies SET settlement_cycle = 'MONTHLY', settlement_weekday = NULL WHERE id = $1`,
-      [monthly.id],
-    );
+    // 옛 정산 컬럼은 1753720000000에서 지웠다 — 이관 SQL 검증 동안만 트랜잭션 안에서 되살리고 되돌린다
+    const runner = ds.createQueryRunner();
+    await runner.connect();
+    await runner.startTransaction();
+    try {
+      await runner.query(`
+        ALTER TABLE partner_fee_policies
+          ADD COLUMN settlement_cycle VARCHAR(20) NOT NULL DEFAULT 'WEEKLY',
+          ADD COLUMN settlement_weekday SMALLINT,
+          ADD COLUMN payment_due_days SMALLINT NOT NULL DEFAULT 3
+      `);
+      await runner.query(
+        `UPDATE partner_fee_policies SET settlement_cycle = 'MONTHLY' WHERE id = $1`,
+        [monthly.id],
+      );
 
-    await ds.query(SEED_PARTNER_SETTLEMENT_POLICIES_SQL);
-    // 다시 돌려도 업체당 지금 정책은 하나
-    await ds.query(SEED_PARTNER_SETTLEMENT_POLICIES_SQL);
+      await runner.query(SEED_PARTNER_SETTLEMENT_POLICIES_SQL);
+      // 다시 돌려도 업체당 지금 정책은 하나
+      await runner.query(SEED_PARTNER_SETTLEMENT_POLICIES_SQL);
 
-    const policyOf = (partnerId: string) =>
-      ds
-        .getRepository(PartnerSettlementPolicyEntity)
-        .findOneByOrFail({ partnerId, isCurrent: true });
+      const policyOf = (partnerId: string) =>
+        runner.manager
+          .getRepository(PartnerSettlementPolicyEntity)
+          .findOneByOrFail({ partnerId, isCurrent: true });
 
-    expect(await policyOf(same.partner.id)).toMatchObject({
-      cycle: PartnerSettlementCycle.WEEKLY,
-      weekday: 1,
-      paymentDueDays: 3,
-      source: PartnerSettlementPolicySource.MIGRATED,
-      requiresReview: false,
-    });
-    const splitPolicy = await policyOf(split.partner.id);
-    expect(splitPolicy).toMatchObject({
-      cycle: PartnerSettlementCycle.MONTHLY,
-      monthDay: 1,
-      source: PartnerSettlementPolicySource.MIGRATED,
-      requiresReview: true,
-    });
-    expect(splitPolicy.reviewNote).toContain('WEEKLY');
-    expect(await policyOf(none.partner.id)).toMatchObject({
-      cycle: PartnerSettlementCycle.DAILY,
-      source: PartnerSettlementPolicySource.DEFAULT,
-      requiresReview: false,
-    });
-    expect(
-      await ds.query(
-        `SELECT COUNT(*)::int AS count FROM partner_settlement_policies`,
-      ),
-    ).toEqual([{ count: 3 }]);
+      expect(await policyOf(same.partner.id)).toMatchObject({
+        cycle: PartnerSettlementCycle.WEEKLY,
+        weekday: 1,
+        paymentDueDays: 3,
+        source: PartnerSettlementPolicySource.MIGRATED,
+        requiresReview: false,
+      });
+      const splitPolicy = await policyOf(split.partner.id);
+      expect(splitPolicy).toMatchObject({
+        cycle: PartnerSettlementCycle.MONTHLY,
+        monthDay: 1,
+        source: PartnerSettlementPolicySource.MIGRATED,
+        requiresReview: true,
+      });
+      expect(splitPolicy.reviewNote).toContain('WEEKLY');
+      expect(await policyOf(none.partner.id)).toMatchObject({
+        cycle: PartnerSettlementCycle.DAILY,
+        source: PartnerSettlementPolicySource.DEFAULT,
+        requiresReview: false,
+      });
+      expect(
+        await runner.query(
+          `SELECT COUNT(*)::int AS count FROM partner_settlement_policies`,
+        ),
+      ).toEqual([{ count: 3 }]);
+    } finally {
+      await runner.rollbackTransaction();
+      await runner.release();
+    }
 
     // 대시보드 감시에 '확인 필요'로 뜬다
+    await ds.getRepository(PartnerSettlementPolicyEntity).save({
+      partnerId: split.partner.id,
+      cycle: PartnerSettlementCycle.MONTHLY,
+      monthDay: 1,
+      cutoffHour: 0,
+      paymentDueDays: 3,
+      source: PartnerSettlementPolicySource.MIGRATED,
+      isCurrent: true,
+      requiresReview: true,
+      reviewNote: '수수료 정책마다 정산 값이 달라요',
+    });
     const integrity = await new PartnerDashboardService(ds).getIntegrity(NOW);
     expect(integrity.checks).toEqual(
       expect.arrayContaining([
