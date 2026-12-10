@@ -134,6 +134,7 @@ export type WorkerIntContext = {
   jobsService: PartnerExchangeJobsService;
   operationsService: PartnerOperationsService;
   notifyReconRequired: jest.Mock;
+  notifyJobAbnormal: jest.Mock;
   /** 서로 다른 workerId를 가진 워커를 만든다 (다중 인스턴스 흉내) */
   createWorker: () => PartnerExchangeJobsWorker;
 };
@@ -155,8 +156,10 @@ export function createWorkerIntContext(ds: DataSource): WorkerIntContext {
     settleIfTerminal: () => Promise.resolve(null),
   } as unknown as PartnerChargeSettlementService;
   const notifyReconRequired = jest.fn().mockResolvedValue(undefined);
+  const notifyJobAbnormal = jest.fn().mockResolvedValue(undefined);
   const notificationService = {
     notifyPartnerReconRequired: notifyReconRequired,
+    notifyPartnerExchangeJobAbnormal: notifyJobAbnormal,
   } as unknown as NotificationService;
   const userService = {
     findActiveAdminUserIds: () => Promise.resolve([]),
@@ -184,6 +187,7 @@ export function createWorkerIntContext(ds: DataSource): WorkerIntContext {
     jobsService,
     operationsService,
     notifyReconRequired,
+    notifyJobAbnormal,
     createWorker: () =>
       new PartnerExchangeJobsWorker(
         ds,

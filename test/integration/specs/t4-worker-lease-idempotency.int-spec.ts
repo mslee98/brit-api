@@ -237,5 +237,14 @@ describe('T4 Worker Lease · 멱등 (partner_exchange_jobs)', () => {
       PartnerExchangeStatus.RECONCILIATION_REQUIRED,
     );
     expect(ctx.notifyReconRequired).toHaveBeenCalledTimes(1);
+    // AD-8: 작업 자체가 멈췄다는 알림도 함께 (거래 기준 1건)
+    expect(ctx.notifyJobAbnormal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        partnerId: fixture.partner.id,
+        exchangeId: exchange.id,
+        jobId: job.id,
+        reason: 'JOB_TYPE_MISMATCH',
+      }),
+    );
   });
 });

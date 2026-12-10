@@ -6,10 +6,12 @@ import { randomUUID } from 'crypto';
 import { DataSource, In } from 'typeorm';
 
 import {
+  PARTNER_EXCHANGE_JOB_ABNORMAL_RETRY_ATTEMPTS,
   PARTNER_EXCHANGE_JOB_BATCH_SIZE,
   PARTNER_EXCHANGE_JOB_INTERVAL_MS,
   PARTNER_EXCHANGE_JOB_LEASE_MS,
   PARTNER_EXCHANGE_JOB_RECON_AFTER_ATTEMPTS,
+  PARTNER_EXCHANGE_JOB_WORKER_EXCEPTION,
 } from './domain/constants/partner-exchange-job.constants';
 import { PartnerExchangeAttemptType } from './domain/enums/partner-exchange-attempt-type.enum';
 import { PartnerExchangeJobStatus } from './domain/enums/partner-exchange-job-status.enum';
@@ -20,6 +22,7 @@ import { PartnerExternalResultStatus } from './domain/enums/partner-external-res
 import { PartnerExchangeAttemptEntity } from './infrastructure/entities/partner-exchange-attempt.entity';
 import { PartnerExchangeEntity } from './infrastructure/entities/partner-exchange.entity';
 import { PartnerExchangeJobEntity } from './infrastructure/entities/partner-exchange-job.entity';
+import type { PartnerExchangeJobAbnormalReason } from '../notifications/domain/constants/notification.constants';
 import { NotificationService } from '../notifications/notification.service';
 import { UserService } from '../users/user.service';
 import { PartnerChargeSettlementService } from './partner-charge-settlement.service';
@@ -74,6 +77,19 @@ function hasMutationTypeMismatch(
 export const JOB_TYPE_MISMATCH_ERROR = 'JOB_TYPE_MISMATCH';
 
 /**
+ * 직전 시도도 예외였고 이번 시도가 기준 횟수 이상 — 같은 오류가 반복되는 job (AD-8).
+ * claim은 attemptCount를 올리고 lastErrorCode는 지우지 않으므로, 이번 시도 번호와 직전 결과를 함께 본다.
+ */
+export function isRepeatedWorkerException(
+  job: Pick<PartnerExchangeJobEntity, 'lastErrorCode' | 'attemptCount'>,
+): boolean {
+  return (
+    job.lastErrorCode === PARTNER_EXCHANGE_JOB_WORKER_EXCEPTION &&
+    job.attemptCount >= PARTNER_EXCHANGE_JOB_ABNORMAL_RETRY_ATTEMPTS
+  );
+}
+
+/**
  * B4-4: 지급 Outbox Worker.
  * - Lease 획득 후 HTTP는 트랜잭션 밖
  * - 불명 시 STATUS 우선 (신규 거래번호 CREDIT 금지)
@@ -124,9 +140,12 @@ export class PartnerExchangeJobsWorker {
                 item.job.attemptCount,
                 false,
               ),
-              lastErrorCode: 'WORKER_EXCEPTION',
+              lastErrorCode: PARTNER_EXCHANGE_JOB_WORKER_EXCEPTION,
             },
           );
+          if (isRepeatedWorkerException(item.job)) {
+            await this.notifyJobAbnormal(item.job, 'REPEATED_WORKER_EXCEPTION');
+          }
         }
       }
     } catch (error) {
@@ -342,6 +361,7 @@ export class PartnerExchangeJobsWorker {
         lastErrorCode: JOB_TYPE_MISMATCH_ERROR,
       },
     );
+    await this.notifyJobAbnormal(item.job, 'JOB_TYPE_MISMATCH');
   }
 
   /** 긴급중단 OFF면 PAUSED job을 PENDING으로 복귀 (STATUS_SYNC 루프 없음) */
@@ -529,6 +549,38 @@ export class PartnerExchangeJobsWorker {
     } catch (error) {
       this.logger.warn(
         `recon notify failed exchange=${exchangeId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  /** 지급 작업 이상 → 관리자 알림. 알림 실패가 워커 흐름을 막지 않는다. */
+  private async notifyJobAbnormal(
+    job: PartnerExchangeJobEntity,
+    reason: PartnerExchangeJobAbnormalReason,
+  ): Promise<void> {
+    try {
+      const exchange = await this.dataSource
+        .getRepository(PartnerExchangeEntity)
+        .findOne({
+          where: { id: job.partnerExchangeId },
+          select: ['id', 'partnerId'],
+        });
+      if (!exchange) {
+        return;
+      }
+      const adminIds = await this.userService.findActiveAdminUserIds();
+      await this.notificationService.notifyPartnerExchangeJobAbnormal({
+        partnerId: exchange.partnerId,
+        exchangeId: exchange.id,
+        jobId: job.id,
+        reason,
+        recipientUserIds: adminIds,
+      });
+    } catch (error) {
+      this.logger.warn(
+        `job abnormal notify failed job=${job.id} reason=${reason}: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );

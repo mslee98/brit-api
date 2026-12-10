@@ -258,6 +258,7 @@
 | P6 | `GET /rates` | 스냅샷 | G 업체별 지금 요율 |
 | P7 | `GET /limited-policies?period&date` | 기간 | G 기간 한정 정책 · 비용 · 효과 |
 | P8 | `GET /admin/partners/:partnerId/dashboard` | — | **기존** 업체 하나 요약 — §4.8로 확장 |
+| P9 | `GET /jobs` | 스냅샷 | 지급 작업 이상 (AD-8) — §4.9 |
 
 `partnerId?`를 주면 그 업체만, 없으면 전체. 업체 상태와 관계없이(`TERMINATED` 포함) 기간 내 발생분은 센다.
 
@@ -406,6 +407,27 @@ P7 — 기간과 겹치는 기간 한정 정책(활성 + `effective_to` 있음) 
 
 ---
 
+### 4.9 P9 `jobs` (지금 기준 · AD-8)
+
+끝나지 않은 거래(`partner_exchanges.status` ∉ `COMPLETED`, `FAILED_CONFIRMED`)의 지급 job만 업체별로 센다. 끝난 거래에 남은 `FAILED` job은 운영이 이미 처리한 것으로 보고 뺀다.
+
+| `kind` | 조건 | 화면 이름 |
+|---|---|---|
+| `FAILED` | job `FAILED` (예: `JOB_TYPE_MISMATCH`) — 자동 재시도 없음 | 멈춤 |
+| `MANUAL_REVIEW` | job `MANUAL_REVIEW` — 대사 대기 저빈도 재조회 | 업체 결과 확인 대기 |
+| `RETRYING` | job `PENDING`·`CLAIMED` + `last_error_code = WORKER_EXCEPTION` + `attempt_count ≥ 3` | 오류 반복 |
+| `PAUSED` | job `PAUSED` — 긴급 중단(의도된 정지) | 긴급 중단 보류 |
+
+```json
+{ "asOf": "…", "total": { "failed": 1, "manualReview": 1, "retrying": 1, "paused": 2 },
+  "items": [ { "partnerId": "…", "partnerName": "비마켓", "failed": 1, "manualReview": 1, "retrying": 1, "paused": 0,
+    "oldestSince": "…", "refs": [ { "exchangeId": "…", "jobId": "…", "kind": "FAILED", "lastErrorCode": "JOB_TYPE_MISMATCH", "attemptCount": 1, "since": "…" } ] } ] }
+```
+
+`since`·`oldestSince`는 job `updated_at`(마지막 변경). `refs`는 오래된 순 최대 20건. 정렬: 손대야 할 작업(`failed + manualReview + retrying`) 많은 순 → 긴급 중단 보류 많은 순 → 업체 이름. 이상이 없으면 `items: []`.
+
+알림 `PARTNER_EXCHANGE_JOB_ABNORMAL`(워커 발송, 거래당 1건)은 종류 불일치와 **예외가 연달아** 난 경우(직전 시도도 예외 + 이번이 3번째 이상)만 보낸다. 표의 `RETRYING`은 최근 시도가 예외인 것만 보므로 알림보다 조금 넓다.
+
 ## 5. 구현 메모
 
 - 읽기 전용 SQL은 `dataSource.query` 또는 QueryBuilder `getRawMany`. bigint는 `::text`로 받아 문자열 그대로 내려준다 (JS number 변환 금지).
@@ -442,6 +464,7 @@ v2: p95 > 1초면 `daily_member_stats` · `daily_partner_stats`(KST 날짜 × �
 
 | 날짜 | 내용 |
 |---|---|
+| 2026-12-10 | v0.8 — P9 `jobs`(지급 작업 이상, AD-8) 추가 |
 | 2026-12-09 | v0.7 — M6 구현으로 회원·업체 API 전부 완료. `rank`에 `CANCEL` 반영, 정렬·동률 규칙과 `name` null 명시 |
 | 2026-12-09 | v0.6.2 — M3 구현. 추이 응답 머리(`DashboardSeriesMetaDto`)·버킷 키 SQL을 P3와 공용화, 추이 쿼리 DTO를 회원 공용/업체(`partnerId`)로 분리 |
 | 2026-12-09 | v0.6.1 — M5 구현. 요청 결말에 `PENDING_SELLER` 포함(생성 코호트의 지금 상태), 분쟁 처리 시간·반복 분쟁 회원을 `{ value, previous }`로, `coinAmount` 대상 명시 |

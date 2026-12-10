@@ -41,4 +41,6 @@ export enum NotificationEventType {
   BANK_ACCOUNT_CHANGE_REQUESTED = 'BANK_ACCOUNT_CHANGE_REQUESTED',
   /** 업체 전환 대사 필요 → 관리자 */
   PARTNER_RECON_REQUIRED = 'PARTNER_RECON_REQUIRED',
+  /** 업체 지급 작업(job)이 멈추거나 같은 오류를 반복 → 관리자 */
+  PARTNER_EXCHANGE_JOB_ABNORMAL = 'PARTNER_EXCHANGE_JOB_ABNORMAL',
 }

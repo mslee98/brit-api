@@ -47,12 +47,16 @@ describe('PartnerExchangeJobsWorker', () => {
   };
   let reconUpdate: { execute: jest.Mock };
   let attemptRepo: { count: jest.Mock };
-  let notificationService: { notifyPartnerReconRequired: jest.Mock };
+  let notificationService: {
+    notifyPartnerReconRequired: jest.Mock;
+    notifyPartnerExchangeJobAbnormal: jest.Mock;
+  };
 
   /** claim 단계에서 돌려줄 job 한 건 */
   function mockClaimedJob(
     jobType: PartnerExchangeJobType,
     attemptCount = 0,
+    lastErrorCode: string | null = null,
   ): void {
     dataSource.transaction.mockImplementation(
       async (fn: (m: unknown) => Promise<unknown>) =>
@@ -65,6 +69,7 @@ describe('PartnerExchangeJobsWorker', () => {
               jobType,
               status: PartnerExchangeJobStatus.PENDING,
               attemptCount,
+              lastErrorCode,
               fenceToken: '0',
               lockedBy: null,
               leaseExpiresAt: null,
@@ -99,6 +104,7 @@ describe('PartnerExchangeJobsWorker', () => {
     };
     notificationService = {
       notifyPartnerReconRequired: jest.fn().mockResolvedValue(undefined),
+      notifyPartnerExchangeJobAbnormal: jest.fn().mockResolvedValue(undefined),
     };
     jobRepo = {
       update: jest.fn().mockResolvedValue({ affected: 0 }),
@@ -421,10 +427,11 @@ describe('PartnerExchangeJobsWorker', () => {
     expect(operationsService.syncPartnerResult).not.toHaveBeenCalled();
   });
 
-  it('CREDIT job이 REDEEM 거래를 가리키면 어느 쪽도 호출하지 않고 job FAILED · 거래 확인 대기', async () => {
+  it('CREDIT job이 REDEEM 거래를 가리키면 어느 쪽도 호출하지 않고 job FAILED · 거래 확인 대기 · 작업 이상 알림', async () => {
     mockClaimedJob(PartnerExchangeJobType.CREDIT);
     exchangeRepo.findOne.mockResolvedValue({
       id: exchangeId,
+      partnerId: 'partner-1',
       exchangeType: PartnerExchangeType.REDEEM,
       status: PartnerExchangeStatus.ASSET_LOCKED,
       externalResultStatus: PartnerExternalResultStatus.NOT_REQUESTED,
@@ -446,6 +453,72 @@ describe('PartnerExchangeJobsWorker', () => {
         lastErrorCode: JOB_TYPE_MISMATCH_ERROR,
       }),
     );
+    expect(
+      notificationService.notifyPartnerExchangeJobAbnormal,
+    ).toHaveBeenCalledWith({
+      partnerId: 'partner-1',
+      exchangeId,
+      jobId,
+      reason: 'JOB_TYPE_MISMATCH',
+      recipientUserIds: ['admin-1'],
+    });
+  });
+
+  describe('반복 예외 알림 (AD-8)', () => {
+    beforeEach(() => {
+      exchangeRepo.findOne.mockImplementation(
+        (options: { select?: string[] }) =>
+          options.select
+            ? Promise.resolve({ id: exchangeId, partnerId: 'partner-1' })
+            : Promise.reject(new Error('db down')),
+      );
+    });
+
+    // claim 때 attemptCount가 1 오르므로 2를 넣으면 이번이 3번째 시도다
+    it('직전 시도도 예외였고 3번째 시도에서 또 예외면 관리자에게 알린다', async () => {
+      mockClaimedJob(PartnerExchangeJobType.STATUS_SYNC, 2, 'WORKER_EXCEPTION');
+
+      await worker.processBatch();
+
+      expect(jobsService.reschedule).toHaveBeenCalledWith(
+        jobId,
+        expect.any(String),
+        expect.any(String),
+        expect.objectContaining({ lastErrorCode: 'WORKER_EXCEPTION' }),
+      );
+      expect(
+        notificationService.notifyPartnerExchangeJobAbnormal,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({
+          partnerId: 'partner-1',
+          exchangeId,
+          jobId,
+          reason: 'REPEATED_WORKER_EXCEPTION',
+        }),
+      );
+    });
+
+    it('첫 예외이거나 시도 횟수가 기준 미만이면 알리지 않는다', async () => {
+      mockClaimedJob(PartnerExchangeJobType.STATUS_SYNC, 5, 'EXTERNAL_UNKNOWN');
+      await worker.processBatch();
+      mockClaimedJob(PartnerExchangeJobType.STATUS_SYNC, 1, 'WORKER_EXCEPTION');
+      await worker.processBatch();
+
+      expect(jobsService.reschedule).toHaveBeenCalledTimes(2);
+      expect(
+        notificationService.notifyPartnerExchangeJobAbnormal,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('알림이 실패해도 워커는 멈추지 않는다', async () => {
+      notificationService.notifyPartnerExchangeJobAbnormal.mockRejectedValue(
+        new Error('notify down'),
+      );
+      mockClaimedJob(PartnerExchangeJobType.STATUS_SYNC, 4, 'WORKER_EXCEPTION');
+
+      await expect(worker.processBatch()).resolves.toBeUndefined();
+      expect(jobsService.reschedule).toHaveBeenCalled();
+    });
   });
 
   it('긴급중단 skip은 job 종류가 아니라 거래 종류로 PAUSED 라벨을 단다 (REDEEM → DEBIT)', async () => {

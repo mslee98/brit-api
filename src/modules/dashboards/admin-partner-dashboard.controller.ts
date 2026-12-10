@@ -25,6 +25,7 @@ import { PartnerDashboardLimitedPoliciesResponseDto } from './dto/partner-dashbo
 import { PartnerDashboardRankingResponseDto } from './dto/partner-dashboard-ranking-response.dto';
 import { PartnerDashboardRatesResponseDto } from './dto/partner-dashboard-rates-response.dto';
 import { PartnerDashboardReceivablesResponseDto } from './dto/partner-dashboard-receivables-response.dto';
+import { PartnerDashboardJobsResponseDto } from './dto/partner-dashboard-jobs-response.dto';
 import { PartnerDashboardSeriesResponseDto } from './dto/partner-dashboard-series-response.dto';
 import { PartnerDashboardSummaryResponseDto } from './dto/partner-dashboard-summary-response.dto';
 import { PartnerDashboardService } from './partner-dashboard.service';
@@ -89,6 +90,19 @@ export class AdminPartnerDashboardController {
   ): Promise<PartnerDashboardReceivablesResponseDto> {
     await this.adminAccessService.assertIsLeaderOrSysAdmin(user);
     return this.partnerDashboardService.getReceivables();
+  }
+
+  @Get('jobs')
+  @ApiOperation({
+    summary:
+      '업체 대시보드 — 지급 작업 이상(멈춤·확인 대기·반복 예외·긴급 중단), 지금 기준 (리더/SYS_ADMIN)',
+  })
+  @ApiOkResponse({ type: PartnerDashboardJobsResponseDto })
+  async getJobs(
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<PartnerDashboardJobsResponseDto> {
+    await this.adminAccessService.assertIsLeaderOrSysAdmin(user);
+    return this.partnerDashboardService.getJobs();
   }
 
   @Get('series')

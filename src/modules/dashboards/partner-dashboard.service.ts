@@ -2,6 +2,10 @@ import { Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 
+import {
+  PARTNER_EXCHANGE_JOB_ABNORMAL_RETRY_ATTEMPTS,
+  PARTNER_EXCHANGE_JOB_WORKER_EXCEPTION,
+} from '../partners/domain/constants/partner-exchange-job.constants';
 import { FeeSettlementCycle } from '../partners/domain/enums/fee-settlement-cycle.enum';
 import { FeeRoundingRule } from '../partners/domain/enums/fee-rounding-rule.enum';
 import { PartnerStatus } from '../partners/domain/enums/partner-status.enum';
@@ -9,6 +13,7 @@ import { KST_TIME_ZONE } from '../../common/utils/kst-range.util';
 import { MAX_REF_IDS } from './dashboard.constants';
 import { DashboardCheckLevel } from './domain/enums/dashboard-check-level.enum';
 import { PartnerIntegrityCheckId } from './domain/enums/partner-integrity-check-id.enum';
+import { PartnerJobAbnormalKind } from './domain/enums/partner-job-abnormal-kind.enum';
 import { PartnerRankingSort } from './domain/enums/partner-ranking-sort.enum';
 import {
   DashboardPeriodQueryDto,
@@ -29,6 +34,11 @@ import {
   PartnerDashboardReceivablesResponseDto,
   PartnerReceivableItemDto,
 } from './dto/partner-dashboard-receivables-response.dto';
+import {
+  PartnerDashboardJobsResponseDto,
+  PartnerJobAbnormalCountsDto,
+  PartnerJobAbnormalItemDto,
+} from './dto/partner-dashboard-jobs-response.dto';
 import { PartnerDashboardSeriesResponseDto } from './dto/partner-dashboard-series-response.dto';
 import {
   PartnerDashboardIntegrityResponseDto,
@@ -102,6 +112,24 @@ const INTEGRITY_ORDER = Object.values(PartnerIntegrityCheckId).sort(
 type PolicyRow = PolicySnapshot & { settlementCycle: FeeSettlementCycle };
 
 type IntegrityRow = { partner_id: string; count: number; ref_ids: string[] };
+
+type JobAbnormalRow = {
+  partner_id: string;
+  partner_name: string;
+  failed: number;
+  manual_review: number;
+  retrying: number;
+  paused: number;
+  oldest_since: Date;
+  refs: Array<{
+    exchangeId: string;
+    jobId: string;
+    kind: PartnerJobAbnormalKind;
+    lastErrorCode: string | null;
+    attemptCount: number;
+    since: string;
+  }>;
+};
 
 /** 한 구간의 기간 값 (이번·직전 두 번 계산해 {value, previous}로 묶는다) */
 type SummaryWindowValues = {
@@ -916,6 +944,111 @@ export class PartnerDashboardService {
     };
   }
 
+  /**
+   * 지급 작업 이상 (P9 · AD-8) — 끝나지 않은 거래의 job만 본다.
+   * 끝난 거래(COMPLETED·FAILED_CONFIRMED)에 남은 FAILED job은 운영이 이미 처리한 것이라 뺀다.
+   */
+  async getJobs(now = new Date()): Promise<PartnerDashboardJobsResponseDto> {
+    const rows = await this.dataSource.query<JobAbnormalRow[]>(
+      `
+      WITH abnormal AS (
+        SELECT e.partner_id,
+          j.id AS job_id,
+          j.partner_exchange_id AS exchange_id,
+          CASE WHEN j.status::text IN ('PENDING', 'CLAIMED') THEN 'RETRYING'
+               ELSE j.status::text END AS kind,
+          j.last_error_code,
+          j.attempt_count,
+          j.updated_at
+        FROM partner_exchange_jobs j
+        JOIN partner_exchanges e ON e.id = j.partner_exchange_id
+        WHERE e.status::text NOT IN ('COMPLETED', 'FAILED_CONFIRMED')
+          AND (
+            j.status::text IN ('FAILED', 'MANUAL_REVIEW', 'PAUSED')
+            OR (
+              j.status::text IN ('PENDING', 'CLAIMED')
+              AND j.last_error_code = $1
+              AND j.attempt_count >= $2
+            )
+          )
+      ),
+      grouped AS (
+        SELECT partner_id,
+          (COUNT(*) FILTER (WHERE kind = 'FAILED'))::int AS failed,
+          (COUNT(*) FILTER (WHERE kind = 'MANUAL_REVIEW'))::int AS manual_review,
+          (COUNT(*) FILTER (WHERE kind = 'RETRYING'))::int AS retrying,
+          (COUNT(*) FILTER (WHERE kind = 'PAUSED'))::int AS paused,
+          MIN(updated_at) AS oldest_since
+        FROM abnormal
+        GROUP BY partner_id
+      )
+      SELECT g.partner_id, p.name AS partner_name,
+        g.failed, g.manual_review, g.retrying, g.paused, g.oldest_since,
+        refs.items AS refs
+      FROM grouped g
+      JOIN partners p ON p.id = g.partner_id
+      CROSS JOIN LATERAL (
+        SELECT COALESCE(json_agg(r ORDER BY r.since ASC), '[]'::json) AS items
+        FROM (
+          SELECT a.exchange_id AS "exchangeId",
+            a.job_id AS "jobId",
+            a.kind,
+            a.last_error_code AS "lastErrorCode",
+            a.attempt_count AS "attemptCount",
+            a.updated_at AS since
+          FROM abnormal a
+          WHERE a.partner_id = g.partner_id
+          ORDER BY a.updated_at ASC
+          LIMIT ${MAX_REF_IDS}
+        ) r
+      ) refs
+      `,
+      [
+        PARTNER_EXCHANGE_JOB_WORKER_EXCEPTION,
+        PARTNER_EXCHANGE_JOB_ABNORMAL_RETRY_ATTEMPTS,
+      ],
+    );
+
+    const total: PartnerJobAbnormalCountsDto = {
+      failed: 0,
+      manualReview: 0,
+      retrying: 0,
+      paused: 0,
+    };
+    const items: PartnerJobAbnormalItemDto[] = rows.map((row) => {
+      const item: PartnerJobAbnormalItemDto = {
+        partnerId: row.partner_id,
+        partnerName: row.partner_name,
+        failed: Number(row.failed),
+        manualReview: Number(row.manual_review),
+        retrying: Number(row.retrying),
+        paused: Number(row.paused),
+        oldestSince: new Date(row.oldest_since).toISOString(),
+        refs: row.refs.map((ref) => ({
+          exchangeId: ref.exchangeId,
+          jobId: ref.jobId,
+          kind: ref.kind,
+          lastErrorCode: ref.lastErrorCode,
+          attemptCount: Number(ref.attemptCount),
+          since: new Date(ref.since).toISOString(),
+        })),
+      };
+      total.failed += item.failed;
+      total.manualReview += item.manualReview;
+      total.retrying += item.retrying;
+      total.paused += item.paused;
+      return item;
+    });
+    items.sort(
+      (a, b) =>
+        needsAction(b) - needsAction(a) ||
+        b.paused - a.paused ||
+        a.partnerName.localeCompare(b.partnerName),
+    );
+
+    return { asOf: now.toISOString(), total, items };
+  }
+
   /** 추이 (P3) — 수수료·할인은 accrued_at, 원금·건수는 completed_at 기준. 빈 버킷은 0 */
   async getSeries(
     query: PartnerDashboardSeriesQueryDto,
@@ -1232,6 +1365,11 @@ export class PartnerDashboardService {
 }
 
 /** 지금 적용 요율 + 계약·끝난 뒤 요율 (P6 한 칸, P4 `rates`) */
+/** 운영이 손대야 하는 작업 수 (긴급 중단 보류는 의도된 정지라 뺀다) */
+function needsAction(counts: PartnerJobAbnormalCountsDto): number {
+  return counts.failed + counts.manualReview + counts.retrying;
+}
+
 function currentRate(
   partnerPolicies: PolicySnapshot[],
   target: ExchangeTarget,

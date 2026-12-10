@@ -11,6 +11,8 @@ import {
   getNotificationCopy,
   getNotificationPolicy,
   type NotificationCopyRole,
+  PARTNER_EXCHANGE_JOB_ABNORMAL_MESSAGES,
+  type PartnerExchangeJobAbnormalReason,
   type TradePushPayload,
 } from './domain/constants/notification.constants';
 import { NotificationActionState } from './domain/enums/notification-action-state.enum';
@@ -598,6 +600,41 @@ export class NotificationService {
       referenceId: params.exchangeId,
       actionPath: `/partners/${params.partnerId}/exchanges/${params.exchangeId}/recon`,
       payload: { partnerId: params.partnerId },
+      recipientUserIds: params.recipientUserIds,
+    });
+  }
+
+  /**
+   * 업체 지급 작업 이상 → ACTIVE ADMIN/SYS_ADMIN.
+   * 사건 키가 (유형, 거래)라 같은 거래는 사유가 달라도 한 번만 알린다.
+   */
+  async notifyPartnerExchangeJobAbnormal(params: {
+    partnerId: string;
+    exchangeId: string;
+    jobId: string;
+    reason: PartnerExchangeJobAbnormalReason;
+    recipientUserIds: string[];
+  }): Promise<void> {
+    if (params.recipientUserIds.length === 0) {
+      return;
+    }
+    const policy = getNotificationPolicy(
+      NotificationEventType.PARTNER_EXCHANGE_JOB_ABNORMAL,
+    );
+    await this.createInAppEvent({
+      eventType: policy.eventType,
+      priority: policy.priority,
+      title: policy.title,
+      message: PARTNER_EXCHANGE_JOB_ABNORMAL_MESSAGES[params.reason],
+      actorUserId: null,
+      referenceType: NotificationReferenceType.PARTNER_EXCHANGE,
+      referenceId: params.exchangeId,
+      actionPath: `/partners/${params.partnerId}/exchanges/${params.exchangeId}/recon`,
+      payload: {
+        partnerId: params.partnerId,
+        jobId: params.jobId,
+        reason: params.reason,
+      },
       recipientUserIds: params.recipientUserIds,
     });
   }
