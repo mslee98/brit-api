@@ -6,7 +6,6 @@ import { AuditLogService } from '../admins/audit-log.service';
 import { AuditActionType } from '../admins/domain/enums/audit-action-type.enum';
 import { AuditTargetType } from '../admins/domain/enums/audit-target-type.enum';
 import { FeeRoundingRule } from './domain/enums/fee-rounding-rule.enum';
-import { FeeSettlementCycle } from './domain/enums/fee-settlement-cycle.enum';
 import { PartnerFeeTarget } from './domain/enums/partner-fee-target.enum';
 import { CreatePartnerFeePolicyDto } from './dto/create-partner-fee-policy.dto';
 import { PartnerFeePolicyResponseDto } from './dto/partner-fee-policy-response.dto';
@@ -103,9 +102,6 @@ export class PartnerFeePoliciesService {
           feeRateBps: dto.feeRateBps,
           fixedFeeAmount: String(dto.fixedFeeAmount ?? 0),
           roundingRule: dto.roundingRule ?? FeeRoundingRule.FLOOR,
-          settlementCycle: dto.settlementCycle ?? FeeSettlementCycle.WEEKLY,
-          settlementWeekday: dto.settlementWeekday ?? null,
-          paymentDueDays: dto.paymentDueDays ?? 3,
           effectiveFrom,
           effectiveTo,
           isActive: dto.isActive ?? true,

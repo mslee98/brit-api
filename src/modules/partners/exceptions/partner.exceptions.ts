@@ -646,4 +646,141 @@ export class PartnerDomainException {
       message: '운영 메모를 입력해 주세요.',
     });
   }
+
+  // ── AD-7 B 정산 ──────────────────────────────────────────
+
+  static settlementPolicyInvalid(detail: string): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_SETTLEMENT_POLICY_INVALID',
+      message: detail,
+    });
+  }
+
+  static settlementPolicyNotFound(): NotFoundException {
+    return new NotFoundException({
+      code: 'PARTNER_SETTLEMENT_POLICY_NOT_FOUND',
+      message: '업체 정산 정책이 없어요.',
+    });
+  }
+
+  static settlementPeriodInvalid(): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_SETTLEMENT_PERIOD_INVALID',
+      message:
+        '정산 기간 끝은 지금 이전이고, 마지막 정산서 기간 끝보다 뒤여야 해요.',
+    });
+  }
+
+  static settlementNothingToBill(): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_SETTLEMENT_NOTHING_TO_BILL',
+      message: '이 기간에 정산할 수수료가 없어요.',
+    });
+  }
+
+  static settlementStatementNotFound(): NotFoundException {
+    return new NotFoundException({
+      code: 'PARTNER_SETTLEMENT_STATEMENT_NOT_FOUND',
+      message: '정산서를 찾을 수 없어요.',
+    });
+  }
+
+  static settlementStatementVoided(): ConflictException {
+    return new ConflictException({
+      code: 'PARTNER_SETTLEMENT_STATEMENT_VOIDED',
+      message: '무효 처리된 정산서예요.',
+    });
+  }
+
+  static settlementStatementHasAllocations(): ConflictException {
+    return new ConflictException({
+      code: 'PARTNER_SETTLEMENT_STATEMENT_HAS_ALLOCATIONS',
+      message: '입금이 배분된 정산서예요. 배분을 먼저 취소해 주세요.',
+    });
+  }
+
+  static settlementDepositNotFound(): NotFoundException {
+    return new NotFoundException({
+      code: 'PARTNER_SETTLEMENT_DEPOSIT_NOT_FOUND',
+      message: '입금 내역을 찾을 수 없어요.',
+    });
+  }
+
+  static settlementDepositCanceled(): ConflictException {
+    return new ConflictException({
+      code: 'PARTNER_SETTLEMENT_DEPOSIT_CANCELED',
+      message: '확인이 취소된 입금이에요.',
+    });
+  }
+
+  static settlementDepositInvalid(detail: string): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_SETTLEMENT_DEPOSIT_INVALID',
+      message: detail,
+    });
+  }
+
+  static settlementDepositDuplicateTransfer(): ConflictException {
+    return new ConflictException({
+      code: 'PARTNER_SETTLEMENT_DEPOSIT_DUPLICATE_TRANSFER',
+      message:
+        '이미 등록된 송금이에요. 네트워크·TXID·이벤트 번호를 확인해 주세요.',
+    });
+  }
+
+  static settlementIdempotencyKeyRequired(): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_SETTLEMENT_IDEMPOTENCY_KEY_REQUIRED',
+      message: 'Idempotency-Key 헤더가 필요해요.',
+    });
+  }
+
+  static settlementIdempotencyConflict(): ConflictException {
+    return new ConflictException({
+      code: 'PARTNER_SETTLEMENT_IDEMPOTENCY_CONFLICT',
+      message: '같은 Idempotency-Key로 다른 업체 입금이 이미 등록됐어요.',
+    });
+  }
+
+  static settlementAllocationExceedsDeposit(): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_SETTLEMENT_ALLOCATION_EXCEEDS_DEPOSIT',
+      message: '입금의 남은 금액보다 많이 배분할 수 없어요.',
+    });
+  }
+
+  static settlementAllocationExceedsStatement(): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_SETTLEMENT_ALLOCATION_EXCEEDS_STATEMENT',
+      message: '정산서의 남은 금액보다 많이 배분할 수 없어요.',
+    });
+  }
+
+  static settlementAllocationNotFound(): NotFoundException {
+    return new NotFoundException({
+      code: 'PARTNER_SETTLEMENT_ALLOCATION_NOT_FOUND',
+      message: '입금 배분을 찾을 수 없어요.',
+    });
+  }
+
+  static settlementAllocationCanceled(): ConflictException {
+    return new ConflictException({
+      code: 'PARTNER_SETTLEMENT_ALLOCATION_CANCELED',
+      message: '이미 취소된 배분이에요.',
+    });
+  }
+
+  static settlementRefundExceedsUnallocated(): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_SETTLEMENT_REFUND_EXCEEDS_UNALLOCATED',
+      message: '배분되지 않은 금액 안에서만 반환을 기록할 수 있어요.',
+    });
+  }
+
+  static settlementEvidenceInvalid(detail: string): BadRequestException {
+    return new BadRequestException({
+      code: 'PARTNER_SETTLEMENT_EVIDENCE_INVALID',
+      message: detail,
+    });
+  }
 }

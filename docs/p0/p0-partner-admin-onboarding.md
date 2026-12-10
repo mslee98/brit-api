@@ -64,7 +64,61 @@
 - 감사 로그 actor는 담당자 `userId`, reason은 고정 문구
 
 Admin 수수료: `GET|POST /v1/admin/partners/:id/fee-policies`, `POST .../deactivate`. 등록은 정책 한 건씩 사유(`reason` 5~500자, 감사 로그)와 함께 받는다(D-17). 종료 시각 없는 0%·고정 0원 정책은 `PARTNER_FEE_POLICY_ZERO_RATE_REQUIRES_END` — 0%는 기간 한정 프로모션만(D-16). 기간 역전은 `PARTNER_FEE_POLICY_INVALID_PERIOD`.  
+Admin 수수료 발생 내역(AD-7 A, 읽기 전용): `GET /v1/admin/partners/:partnerId/fee-accruals` — 포털 `GET /v1/partner/fee-accruals`와 같은 서비스(`PartnerPortalService.listFeeAccruals`)·같은 조건(`exchangeType`, `status`, `from` 이상·`to` 미만 `accruedAt`, `page`/`size`)·같은 응답이다. 최신 `accruedAt`순. 응답의 `statementId`·`statementNumber`는 그 수수료가 지금 묶인 유효 정산서(없으면 `null`). ACCRUED→SETTLED 전이는 정산서 입금 배분으로만 일어난다(§3.1, AD-7 B).  
 Admin 준비: `POST .../assets`, `POST .../user-links`, 해제 `POST .../user-links/:linkId/unlink`.  
+
+### 3.1 업체 정산 (AD-7 B)
+
+정산은 거래 건별이 아니라 **기간 집계**다. 수수료 정책은 수수료 산정만 맡고, 주기·기한은 업체 정산 정책이 맡는다.
+
+**정산 정책** `partner_settlement_policies` — 업체마다 이력 행, 지금 정책 1건만 `is_current`(partial unique).
+
+| 필드 | 값 |
+|---|---|
+| `cycle` | `DAILY`(기본) · `WEEKLY`(`weekday` 1=월~7=일) · `MONTHLY`(`monthDay` 1~28) · `EVERY_N_DAYS`(`intervalDays` 2~90 + `anchorDate`) · `MANUAL`(자동 생성 없음) |
+| `cutoffHour` | 0~23, KST 기준 시간. 기간은 `[그날 cutoff, 다음 cutoff)` |
+| `paymentDueDays` | 0~60. `dueAt = periodEnd + N일` |
+| `source` | `DEFAULT`(업체 생성 시 DAILY) · `MIGRATED`(수수료 정책에서 이관) · `ADMIN`(관리자 변경) |
+| `requiresReview` · `reviewNote` | 이관 때 CHARGE/REDEEM 정책끼리 정산 값이 달랐던 업체. 가장 최근 정책 값으로 만들고 표시만 한다(대시보드 `SETTLEMENT_POLICY_REVIEW`). 관리자가 정책을 바꾸면 새 행은 `false` |
+
+변경은 사유(5~500자) 필수, 이전 행 `is_current=false` + 새 행. 이미 만든 정산서는 `policy_snapshot`을 들고 있어 영향 없다.
+
+**정산서** `partner_settlement_statements` + 항목 `partner_settlement_statement_items`
+
+- 스케줄러(5분 `@Interval`)가 MANUAL이 아닌 업체마다 방금 닫힌 기간 1개를 만든다. 관리자는 `periodEnd`를 주고 수동으로 만들 수 있다.
+- 대상: `accrued_at < periodEnd`, `status = ACCRUED`, 유효 항목이 없는 수수료. CHARGE·REDEEM을 한 정산서에 합친다. `periodStart` 이상은 **당기**, 그 전(늦게 완료된 거래, 무효로 풀린 항목)은 **이월**(`isCarriedOver`). 금액·건수를 `current*`·`carried*`로 나눠 저장한다. 0건이면 만들지 않는다.
+- 기존 정산서의 미납 잔액은 이월하지 않는다. 그 정산서에 남는다.
+- 기간: 스케줄은 `max(정책 기간 시작, 마지막 유효 정산서 periodEnd)`, 수동은 마지막 유효 정산서 `periodEnd`(없으면 가장 이른 대상 `accruedAt`).
+- 중복 방지: 업체 advisory lock + 수수료 행 `FOR UPDATE` + partial unique `(partner_id, period_start, period_end) WHERE status<>'VOID'`, `(accrual_id) WHERE released_at IS NULL`.
+- 상태: `ISSUED` → `PARTIALLY_PAID` → `PAID`(유효 배분 합 = 합계). 배분이 바뀔 때마다 다시 계산한다. `PAID`가 되면 항목 수수료를 `SETTLED`(`settled_at`), `PAID`에서 풀리면 `ACCRUED`로 되돌린다. 응답의 `outstandingAmount = total − paid`, `isOverdue = dueAt < now && status ∉ {PAID, VOID}`.
+- 무효(`VOID`, **SYS_ADMIN**): `reasonCode`(`DUPLICATE` · `WRONG_PERIOD` · `WRONG_AMOUNT` · `OTHER`) + 사유. 유효 배분이 있으면 `PARTNER_SETTLEMENT_STATEMENT_HAS_ALLOCATIONS` — 배분을 먼저 취소한다. 행은 지우지 않고, 항목은 `released_at`으로 풀려 다음 정산서에 이월된다.
+
+**입금** `partner_settlement_deposits` (+ `_files`, `_allocations`)
+
+- BRIT 법인 계좌·지갑으로 들어온 실제 입금을 관리자가 확인한 뒤 등록한다. 정산서와 별도 엔티티이고, 배분(allocation)으로 연결한다. `Idempotency-Key` 헤더 필수(같은 키 재요청은 같은 입금을 돌려준다).
+- `USDT`: `network`(`TRON_TRC20` · `ETHEREUM_ERC20` · `BSC_BEP20` · `POLYGON`), `txHash`, `eventIndex`(기본 0), `assetAmount`(소수 6자리), `fromAddress`, `toAddress`, `exchangeRate`, `depositedAt`. `krwAmount = FLOOR(assetAmount × exchangeRate)`를 서버가 계산한다(보낸 값이 다르면 거부). 세 값을 따로 보존한다. 같은 `(network, lower(txHash), eventIndex)`는 취소되지 않은 입금에 한 번만 — `PARTNER_SETTLEMENT_DEPOSIT_DUPLICATE_TRANSFER`.
+- `BANK_TRANSFER`: `depositorName`, `krwAmount`, `depositedAt`, 선택 `bankTransactionId`(업체별 중복 금지).
+- MVP는 수동 확인(`source = MANUAL`): 관리자가 탐색기·은행 내역에서 성공 여부, 토큰, 수신 주소, 금액을 확인한다. `BANK_API`·`CHAIN_API`, `externalReference`는 연동용 자리만 있다.
+- 증빙: jpeg/png/webp/pdf, 파일당 10MB, 요청당 5개, 입금당 20개. `assets/settlements/<depositId>/`(분쟁 증빙과 같이 `/assets`로 공개 서빙).
+- 배분: 입금 잔액(`krw − allocated − refunded`)과 정산서 잔액을 넘지 못한다. 한 입금을 여러 정산서에(일괄), 여러 입금을 한 정산서에(부분) 배분할 수 있다. 초과 입금은 자동 배분하지 않고 미배분(`unallocatedKrwAmount`)으로 남는다. 잠금 순서: 입금 → 정산서(id순).
+- **SYS_ADMIN**: 배분 취소(정산 완료 취소), 입금 확인 취소(시스템 기록만, 그 입금의 유효 배분을 연쇄 취소), 반환 기록(실제 자금 반환, 미배분 잔액 안에서만). 모두 사유 필수, 행은 지우지 않는다.
+
+**이력**: `partner_settlement_events`(정책·정산서·입금·배분의 action, from/to 상태, before/after, 사유, actor, ip)와 관리자 작업은 `audit_logs`(`*_PARTNER_SETTLEMENT_*`)에 같이 남긴다.
+
+| 메서드 | 경로 (`/v1/admin/partners/:partnerId/…`) | 권한 |
+|---|---|---|
+| GET · PUT | `settlement-policy` | ADMIN |
+| GET | `settlement-policy/history` | ADMIN |
+| GET · POST | `settlement-statements` (POST `{ periodEnd }`) | ADMIN |
+| GET | `settlement-statements/:statementId` (항목·배분·이력) | ADMIN |
+| POST | `settlement-statements/:statementId/void` | SYS_ADMIN |
+| GET · POST | `settlement-deposits` (POST: `Idempotency-Key`, 선택 `allocations[]`) | ADMIN |
+| GET | `settlement-deposits/:depositId` | ADMIN |
+| POST | `settlement-deposits/:depositId/allocations` · `/files`(multipart `files`) | ADMIN |
+| POST | `settlement-deposits/:depositId/cancel` · `/refunds` | SYS_ADMIN |
+| POST | `settlement-allocations/:allocationId/cancel` | SYS_ADMIN |
+
+**수수료 정책 정산 필드**: `settlement_cycle`·`settlement_weekday`·`payment_due_days`는 Deprecated. 마이그레이션 `1753710000000-AddPartnerSettlements`가 값을 업체 정산 정책으로 옮겼고, API 요청·응답에서는 빠졌다. 참조를 다 걷어낸 뒤 컬럼을 제거한다. 포털 업체 정산 화면은 후속이다.
 사용자 연결은 POL-LINK-001(업체별 1:1, 해제 이력 보존): 같은 업체 다른 키 → `PARTNER_USER_ALREADY_LINKED`, 타 사용자 키 → `PARTNER_USER_LINK_ALREADY_EXISTS`. 정책 SoT `brit-front/docs/domains/merchant.md` §5.1.  
 CHARGE/REDEEM: `POST /v1/partner/exchanges/charge|redeem` (Client Secret + scope, 업체 ACTIVE).  
 멱등: `(partner_id, idempotency_key)` unique (업체 스코프). Sandbox 동기 경로는 중간 상태 row를 여러 번 저장하지 않고 COMPLETED로 확정.  
@@ -352,6 +406,25 @@ API Secret·Webhook Secret·Operations 서명 키를 회전해도 이전 키를 
 | PARTNER_CLIENT_ORIGINS_REQUIRED | PUBLIC_SDK Origin 필요 |
 | PARTNER_WEBHOOK_URL_NOT_CONFIGURED | Webhook URL 없는 Client의 Delivery 재전송·테스트 전송 |
 | PARTNER_WEBHOOK_SECRET_MISSING | 쓸 수 있는 Webhook 서명 키 없음 (테스트 전송) |
+| PARTNER_SETTLEMENT_POLICY_INVALID | 정산 정책 값이 주기와 맞지 않음 (400) |
+| PARTNER_SETTLEMENT_POLICY_NOT_FOUND | 정산 정책 없음 (404) |
+| PARTNER_SETTLEMENT_PERIOD_INVALID | 수동 생성 `periodEnd`가 마지막 정산서 이전·미래 (400) |
+| PARTNER_SETTLEMENT_NOTHING_TO_BILL | 수동 생성 대상 수수료 없음 (400) |
+| PARTNER_SETTLEMENT_STATEMENT_NOT_FOUND | 정산서 없음 (404) |
+| PARTNER_SETTLEMENT_STATEMENT_VOIDED | 무효 정산서에 배분·재무효 (409) |
+| PARTNER_SETTLEMENT_STATEMENT_HAS_ALLOCATIONS | 유효 배분이 남은 정산서 무효 (409) |
+| PARTNER_SETTLEMENT_DEPOSIT_NOT_FOUND | 입금 없음 (404) |
+| PARTNER_SETTLEMENT_DEPOSIT_CANCELED | 취소된 입금에 작업 (409) |
+| PARTNER_SETTLEMENT_DEPOSIT_INVALID | 수단별 필드 누락·환산 불일치·미래 시각 (400) |
+| PARTNER_SETTLEMENT_DEPOSIT_DUPLICATE_TRANSFER | 같은 체인 이벤트·은행 거래 재등록 (409) |
+| PARTNER_SETTLEMENT_IDEMPOTENCY_KEY_REQUIRED | `Idempotency-Key` 없음 (400) |
+| PARTNER_SETTLEMENT_IDEMPOTENCY_CONFLICT | 같은 키를 다른 업체에 사용 (409) |
+| PARTNER_SETTLEMENT_ALLOCATION_EXCEEDS_DEPOSIT | 배분 합이 입금 잔액 초과 (400) |
+| PARTNER_SETTLEMENT_ALLOCATION_EXCEEDS_STATEMENT | 배분이 정산서 잔액 초과 (400) |
+| PARTNER_SETTLEMENT_ALLOCATION_NOT_FOUND | 배분 없음 (404) |
+| PARTNER_SETTLEMENT_ALLOCATION_CANCELED | 이미 취소된 배분 (409) |
+| PARTNER_SETTLEMENT_REFUND_EXCEEDS_UNALLOCATED | 반환이 미배분 잔액 초과 (400) |
+| PARTNER_SETTLEMENT_EVIDENCE_INVALID | 증빙 형식·크기·개수 위반 (400) |
 
 ---
 
@@ -383,3 +456,6 @@ Sandbox는 출시 플래그만 우회. Hold 완료 건은 출시 OFF여도 Gate3
 - [x] 업체 포털 (`brit-partner`) 조회·Sandbox CHARGE/REDEEM
 - [x] idempotency partner-scope + Partners/Members 단위 테스트
 - [x] Production 게이트 util (§8.9 · TQ-0 · Gate3 출시/긴급중단 분리)
+- [x] 업체 정산 정책·정산서·입금 (AD-7 B, `1753710000000-AddPartnerSettlements`)
+- [ ] 수수료 정책 정산 컬럼 제거 (Deprecated 2단계)
+- [ ] 포털 정산 화면·체인/은행 API 연동 (후속)

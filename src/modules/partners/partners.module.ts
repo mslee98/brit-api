@@ -7,6 +7,7 @@ import { AuthGuardsModule } from '../auth/auth-guards.module';
 import { CoinsModule } from '../coins/coins.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { UsersModule } from '../users/users.module';
+import { AdminPartnerSettlementsController } from './admin-partner-settlements.controller';
 import { AdminPartnersController } from './admin-partners.controller';
 import { EmbedLinkSessionsController } from './embed-link-sessions.controller';
 import { EmbedPaymentIntentsController } from './embed-payment-intents.controller';
@@ -31,6 +32,13 @@ import { PartnerExchangeOpsNoteEntity } from './infrastructure/entities/partner-
 import { PartnerWebhookDeliveryEntity } from './infrastructure/entities/partner-webhook-delivery.entity';
 import { PartnerFeeAccrualEntity } from './infrastructure/entities/partner-fee-accrual.entity';
 import { PartnerFeePolicyEntity } from './infrastructure/entities/partner-fee-policy.entity';
+import { PartnerSettlementAllocationEntity } from './infrastructure/entities/partner-settlement-allocation.entity';
+import { PartnerSettlementDepositFileEntity } from './infrastructure/entities/partner-settlement-deposit-file.entity';
+import { PartnerSettlementDepositEntity } from './infrastructure/entities/partner-settlement-deposit.entity';
+import { PartnerSettlementEventEntity } from './infrastructure/entities/partner-settlement-event.entity';
+import { PartnerSettlementPolicyEntity } from './infrastructure/entities/partner-settlement-policy.entity';
+import { PartnerSettlementStatementItemEntity } from './infrastructure/entities/partner-settlement-statement-item.entity';
+import { PartnerSettlementStatementEntity } from './infrastructure/entities/partner-settlement-statement.entity';
 import { PartnerLinkSessionEntity } from './infrastructure/entities/partner-link-session.entity';
 import { PartnerMemberEntity } from './infrastructure/entities/partner-member.entity';
 import { PartnerPaymentIntentEntity } from './infrastructure/entities/partner-payment-intent.entity';
@@ -43,6 +51,11 @@ import { PartnerExchangeJobsService } from './partner-exchange-jobs.service';
 import { PartnerExchangeJobsWorker } from './partner-exchange-jobs.worker';
 import { PartnerExchangeService } from './partner-exchange.service';
 import { PartnerReconciliationService } from './partner-reconciliation.service';
+import { PartnerSettlementDepositsService } from './partner-settlement-deposits.service';
+import { PartnerSettlementEvidenceStorage } from './partner-settlement-evidence.storage';
+import { PartnerSettlementPoliciesService } from './partner-settlement-policies.service';
+import { PartnerSettlementStatementScheduler } from './partner-settlement-statement.scheduler';
+import { PartnerSettlementStatementsService } from './partner-settlement-statements.service';
 import { PartnerWebhookDeliveriesService } from './partner-webhook-deliveries.service';
 import { PartnerWebhookDeliveryWorker } from './partner-webhook-delivery.worker';
 import { PartnerExchangesController } from './partner-exchanges.controller';
@@ -88,6 +101,13 @@ import { PartnersService } from './partners.service';
       PartnerExchangeOpsNoteEntity,
       PartnerFeePolicyEntity,
       PartnerFeeAccrualEntity,
+      PartnerSettlementPolicyEntity,
+      PartnerSettlementStatementEntity,
+      PartnerSettlementStatementItemEntity,
+      PartnerSettlementDepositEntity,
+      PartnerSettlementDepositFileEntity,
+      PartnerSettlementAllocationEntity,
+      PartnerSettlementEventEntity,
       PartnerCoinWalletEntity,
       PartnerCoinLedgerEntryEntity,
     ]),
@@ -99,6 +119,7 @@ import { PartnersService } from './partners.service';
   ],
   controllers: [
     AdminPartnersController,
+    AdminPartnerSettlementsController,
     PartnerPortalController,
     PartnerPortalClientsController,
     PartnerExchangesController,
@@ -130,6 +151,11 @@ import { PartnersService } from './partners.service';
     PartnerChargeSettlementService,
     PartnerOperationsService,
     PartnerReconciliationService,
+    PartnerSettlementPoliciesService,
+    PartnerSettlementStatementsService,
+    PartnerSettlementDepositsService,
+    PartnerSettlementEvidenceStorage,
+    PartnerSettlementStatementScheduler,
     PartnerMemberGuard,
     PartnerClientAuthGuard,
   ],
@@ -148,6 +174,9 @@ import { PartnersService } from './partners.service';
     PartnerReconciliationService,
     PartnerPaymentIntentsService,
     PartnerCoinService,
+    PartnerSettlementPoliciesService,
+    PartnerSettlementStatementsService,
+    PartnerSettlementDepositsService,
   ],
 })
 export class PartnersModule {}

@@ -188,11 +188,14 @@ export class PartnerPortalService {
       .take(size)
       .getManyAndCount();
 
+    const statements = await this.activeStatementsOf(rows.map((row) => row.id));
+
     return {
       items: rows.map((row) =>
         PartnerFeeAccrualResponseDto.from(
           row,
           row.partnerExchange?.exchangeNumber ?? null,
+          statements.get(row.id) ?? null,
         ),
       ),
       pagination: buildPaginationMeta(page, size, totalItems),
@@ -231,7 +234,10 @@ export class PartnerPortalService {
       qb.andWhere('exchange.requestedAt < :to', { to: new Date(query.to) });
     }
 
-    qb.orderBy('exchange.requestedAt', 'DESC').addOrderBy('exchange.id', 'DESC');
+    qb.orderBy('exchange.requestedAt', 'DESC').addOrderBy(
+      'exchange.id',
+      'DESC',
+    );
 
     const [rows, totalItems] = await qb
       .skip((page - 1) * size)
@@ -242,6 +248,34 @@ export class PartnerPortalService {
       items: rows.map((row) => PartnerExchangeResponseDto.from(row)),
       pagination: buildPaginationMeta(page, size, totalItems),
     };
+  }
+
+  /** 수수료 → 지금 유효하게 귀속된 정산서 (무효로 풀린 귀속은 빼고) */
+  private async activeStatementsOf(
+    accrualIds: string[],
+  ): Promise<Map<string, { id: string; statementNumber: string }>> {
+    if (accrualIds.length === 0) {
+      return new Map();
+    }
+    const rows: Array<{
+      accrual_id: string;
+      id: string;
+      statement_number: string;
+    }> = await this.dataSource.query(
+      `
+        SELECT i.accrual_id, s.id, s.statement_number
+          FROM partner_settlement_statement_items i
+          JOIN partner_settlement_statements s ON s.id = i.statement_id
+         WHERE i.accrual_id = ANY($1::uuid[]) AND i.released_at IS NULL
+      `,
+      [accrualIds],
+    );
+    return new Map(
+      rows.map((row) => [
+        row.accrual_id,
+        { id: row.id, statementNumber: row.statement_number },
+      ]),
+    );
   }
 
   private async requirePartner(partnerId: string): Promise<PartnerEntity> {

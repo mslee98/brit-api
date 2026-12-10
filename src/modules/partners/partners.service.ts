@@ -16,6 +16,7 @@ import { SearchAdminPartnersDto } from './dto/search-admin-partners.dto';
 import { UpdatePartnerDto } from './dto/update-partner.dto';
 import { PartnerDomainException } from './exceptions/partner.exceptions';
 import { PartnerEntity } from './infrastructure/entities/partner.entity';
+import { ensureCurrentSettlementPolicy } from './partner-settlement-policies.service';
 
 /**
  * 업체(partners) 등록·수정·상태 전이.
@@ -94,6 +95,8 @@ export class PartnersService {
             memo: dto.memo?.trim() || null,
           }),
         );
+        // 정산 정책은 업체 단위 — 새 업체는 기본(일 정산)으로 시작한다
+        await ensureCurrentSettlementPolicy(manager, saved.id);
 
         await this.auditLogService.writeInTransaction(manager, {
           actorUserId,

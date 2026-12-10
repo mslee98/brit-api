@@ -335,14 +335,29 @@
 
 ### 4.3 P2 `receivables` (지금 기준)
 
-업체별 `ACCRUED` 합계·건수·가장 오래된 `accrued_at` + 기간 무관 누적 `SETTLED` 합계. 정렬: 미정산 금액 내림차순. 연체는 D-9 이후.
+업체별 미정산(`ACCRUED`)과 정산서 미납을 나눠 본다(v0.9, AD-7 B). 정렬: 미정산 금액 내림차순.
+
+| 필드 | 뜻 |
+|---|---|
+| `accrued` · `count` · `oldestAccruedAt` | `ACCRUED` 수수료 전체(정산서에 들어갔지만 아직 `PAID`가 아닌 것 포함) |
+| `unbilledAmount` · `unbilledCount` | 그중 유효 정산서 항목이 없는 것 — 다음 정산서로 갈 금액 |
+| `currentDue` | 이번 정산금: 가장 최근(`period_end`) 유효 정산서의 `total − paid` |
+| `priorDue` | 기존 미납금: 그보다 앞선 유효 정산서들의 `total − paid` |
+| `totalDue` | 전체 미납금 = `currentDue + priorDue` |
+| `overdueAmount` · `earliestDueAt` | 잔액이 남은 정산서 중 `due_at < now` 합계, 가장 이른 기한 |
+| `settledTotal` | 기간 무관 누적 `SETTLED` |
+| `settlementCycle` · `requiresReview` | 업체 정산 정책(`partner_settlement_policies.is_current`). 정책 행 없으면 `null` · `false` |
+
+`total`: `accrued`, `count`, `unbilledAmount`, `currentDue`, `priorDue`, `totalDue`, `overdueAmount`.
 
 ```json
-{ "asOf": "…", "total": { "accrued": "132400", "count": 1061 },
-  "items": [ { "partnerId": "…", "partnerName": "에이샵", "accrued": "41200", "count": 330, "oldestAccruedAt": "2026-11-30T03:00:00.000Z", "settledTotal": "520000", "settlementCycle": "WEEKLY" } ] }
+{ "asOf": "…", "total": { "accrued": "132400", "count": 1061, "unbilledAmount": "8400", "currentDue": "41000", "priorDue": "12000", "totalDue": "53000", "overdueAmount": "12000" },
+  "items": [ { "partnerId": "…", "partnerName": "에이샵", "accrued": "41200", "count": 330, "oldestAccruedAt": "2026-11-30T03:00:00.000Z",
+    "unbilledAmount": "3200", "unbilledCount": 21, "currentDue": "38000", "priorDue": "0", "totalDue": "38000", "overdueAmount": "0",
+    "earliestDueAt": "2026-12-14T15:00:00.000Z", "settledTotal": "520000", "settlementCycle": "DAILY", "requiresReview": false } ] }
 ```
 
-`settlementCycle`: 그 업체 지금 적용 정책(충전 기준, 없으면 환전)의 값. 정책 없으면 `null`. `ACCRUED`·`SETTLED` 발생 행이 하나도 없는 업체는 목록에 없다.
+발생 행(`ACCRUED`·`SETTLED`)도 유효 정산서도 없는 업체는 목록에 없다. 수수료 정책의 `settlement_cycle`은 더 보지 않는다(Deprecated).
 
 ### 4.4 P3 `series`
 
@@ -381,6 +396,7 @@
 | `ZERO_RATE_CONTRACT` | 활성 · `effective_to IS NULL` · `fee_rate_bps = 0 AND fixed_fee_amount = 0` | `CRITICAL` (D-16) |
 | `LIMITED_ABOVE_CONTRACT` | 활성 기간 한정 정책 요율 > 같은 대상 계약 요율 | `WARNING` |
 | `LIMITED_ENDING_SOON` | 활성 기간 한정 정책 `effective_to ∈ [now, now+7일)` | `INFO` |
+| `SETTLEMENT_POLICY_REVIEW` | `ACTIVE`·`SUSPENDED` 업체의 지금 정산 정책이 `requires_review` (이관 때 CHARGE/REDEEM 정산 값 충돌). `refIds` = 정책 id. 어드민은 업체 정산 탭으로 보낸다 | `WARNING` |
 
 이상이 없으면 `checks: []` — 프론트는 '이상 없음' 한 줄.
 
@@ -464,6 +480,7 @@ v2: p95 > 1초면 `daily_member_stats` · `daily_partner_stats`(KST 날짜 × �
 
 | 날짜 | 내용 |
 |---|---|
+| 2026-12-11 | v0.9 — AD-7 B. P2 `receivables`를 미정산(`unbilled*`)·이번 정산금·기존 미납·전체 미납·연체로 나누고 `settlementCycle`을 업체 정산 정책에서 읽는다. P5에 `SETTLEMENT_POLICY_REVIEW` 추가 |
 | 2026-12-10 | v0.8 — P9 `jobs`(지급 작업 이상, AD-8) 추가 |
 | 2026-12-09 | v0.7 — M6 구현으로 회원·업체 API 전부 완료. `rank`에 `CANCEL` 반영, 정렬·동률 규칙과 `name` null 명시 |
 | 2026-12-09 | v0.6.2 — M3 구현. 추이 응답 머리(`DashboardSeriesMetaDto`)·버킷 키 SQL을 P3와 공용화, 추이 쿼리 DTO를 회원 공용/업체(`partnerId`)로 분리 |

@@ -1,17 +1,12 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { randomUUID } from 'crypto';
-import { mkdir, writeFile } from 'fs/promises';
-import { extname, join } from 'path';
+import { extname } from 'path';
 
+import { writeAssetFile } from '../../common/utils/asset-file.util';
 import { resolveAssetRootPath } from '../../common/utils/asset-root-path.util';
 import { DISPUTE_EVIDENCE_MAX_BYTES } from './domain/constants/trade.constants';
 
-const ALLOWED_MIME = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-]);
+const ALLOWED_MIME = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 const EXT_BY_MIME: Record<string, string> = {
   'image/jpeg': '.jpg',
@@ -50,16 +45,15 @@ export class DisputeEvidenceStorage {
     const ext =
       EXT_BY_MIME[mimeType] ??
       (extname(file.originalname).toLowerCase() || '.jpg');
-    const filename = `${randomUUID()}${ext}`;
-    const assetRoot = resolveAssetRootPath(
-      this.configService.get<string>('ASSET_ROOT_PATH'),
+    const { url, filename } = await writeAssetFile(
+      resolveAssetRootPath(this.configService.get<string>('ASSET_ROOT_PATH')),
+      ['disputes', disputeId],
+      ext,
+      file.buffer,
     );
-    const dir = join(assetRoot, 'assets', 'disputes', disputeId);
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, filename), file.buffer);
 
     return {
-      url: `/assets/disputes/${disputeId}/${filename}`,
+      url,
       mimeType,
       originalName: file.originalname || filename,
     };

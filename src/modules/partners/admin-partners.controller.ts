@@ -46,6 +46,7 @@ import { UpdatePartnerDto } from './dto/update-partner.dto';
 import { UpdatePartnerMemberDto } from './dto/update-partner-member.dto';
 import { UpdatePartnerCreditLimitDto } from './dto/partner-wallet.dto';
 import { SearchPartnerExchangesDto } from './dto/search-partner-exchanges.dto';
+import { SearchPartnerFeeAccrualsDto } from './dto/search-partner-fee-accruals.dto';
 import { PartnerClientsService } from './partner-clients.service';
 import { PartnerExchangeService } from './partner-exchange.service';
 import { PartnerFeePoliciesService } from './partner-fee-policies.service';
@@ -315,6 +316,17 @@ export class AdminPartnersController {
     @Query() query: SearchPartnerExchangesDto,
   ) {
     return this.partnerPortalService.listExchanges(partnerId, query);
+  }
+
+  @Get(':partnerId/fee-accruals')
+  @ApiOperation({
+    summary: '업체 수수료 발생 내역 (읽기 전용, 포털과 같은 조회 조건)',
+  })
+  listFeeAccruals(
+    @Param('partnerId', ParseUUIDPipe) partnerId: string,
+    @Query() query: SearchPartnerFeeAccrualsDto,
+  ) {
+    return this.partnerPortalService.listFeeAccruals(partnerId, query);
   }
 
   @Get(':partnerId/user-links')

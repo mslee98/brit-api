@@ -9,6 +9,7 @@ import { AuditTargetType } from '../admins/domain/enums/audit-target-type.enum';
 import { PartnerStatus } from './domain/enums/partner-status.enum';
 import { PartnerEntity } from './infrastructure/entities/partner.entity';
 import { PartnersService } from './partners.service';
+import { PartnerSettlementPolicyEntity } from './infrastructure/entities/partner-settlement-policy.entity';
 
 describe('PartnersService', () => {
   let service: PartnersService;
@@ -26,16 +27,27 @@ describe('PartnersService', () => {
   const actorUserId = 'admin-1';
   const now = new Date('2026-11-05T01:00:00.000Z');
 
+  const settlementPolicyInsert = jest.fn();
+  const settlementPolicyFindOneOrFail = jest
+    .fn()
+    .mockResolvedValue({ id: 'policy-1' });
+
   const runTransaction = async <T>(
     work: (manager: {
       getRepository: (entity: unknown) => unknown;
+      query: jest.Mock;
     }) => Promise<T>,
   ): Promise<T> => {
     const manager = {
       getRepository: (entity: unknown) => {
         if (entity === PartnerEntity) return partnerRepo;
+        // 업체 생성 시 기본 정산 정책 (AD-7 B)
+        if (entity === PartnerSettlementPolicyEntity) {
+          return { findOneOrFail: settlementPolicyFindOneOrFail };
+        }
         throw new Error(`unexpected repository: ${String(entity)}`);
       },
+      query: settlementPolicyInsert,
     };
     return work(manager);
   };
@@ -103,6 +115,11 @@ describe('PartnersService', () => {
           code: 'SHOP_A',
           status: PartnerStatus.ACTIVE,
         }),
+      );
+      // 새 업체는 기본 정산 정책(일 정산)으로 시작한다
+      expect(settlementPolicyInsert).toHaveBeenCalledWith(
+        expect.stringContaining('INSERT INTO partner_settlement_policies'),
+        expect.arrayContaining(['partner-1', 'DAILY']),
       );
       expect(auditLogService.writeInTransaction).toHaveBeenCalledWith(
         expect.anything(),

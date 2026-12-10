@@ -12,9 +12,12 @@ import {
 } from 'class-validator';
 
 import { FeeRoundingRule } from '../domain/enums/fee-rounding-rule.enum';
-import { FeeSettlementCycle } from '../domain/enums/fee-settlement-cycle.enum';
 import { PartnerFeeTarget } from '../domain/enums/partner-fee-target.enum';
 
+/**
+ * 수수료 정책 = CHARGE/REDEEM별 수수료 산정만.
+ * 정산 주기·요일·입금 기한은 업체 정산 정책(`PUT …/settlement-policy`)에서 관리한다 (AD-7 B).
+ */
 export class CreatePartnerFeePolicyDto {
   @ApiProperty({ enum: PartnerFeeTarget })
   @IsEnum(PartnerFeeTarget)
@@ -36,28 +39,6 @@ export class CreatePartnerFeePolicyDto {
   @IsOptional()
   @IsEnum(FeeRoundingRule)
   roundingRule?: FeeRoundingRule;
-
-  @ApiPropertyOptional({
-    enum: FeeSettlementCycle,
-    default: FeeSettlementCycle.WEEKLY,
-  })
-  @IsOptional()
-  @IsEnum(FeeSettlementCycle)
-  settlementCycle?: FeeSettlementCycle;
-
-  @ApiPropertyOptional({ example: 1, description: '1=월 … 7=일 (WEEKLY)' })
-  @IsOptional()
-  @IsInt()
-  @Min(1)
-  @Max(7)
-  settlementWeekday?: number | null;
-
-  @ApiPropertyOptional({ example: 3 })
-  @IsOptional()
-  @IsInt()
-  @Min(0)
-  @Max(90)
-  paymentDueDays?: number;
 
   @ApiProperty({ example: '2026-11-05T00:00:00.000Z' })
   @IsISO8601()

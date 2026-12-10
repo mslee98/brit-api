@@ -6,7 +6,7 @@ import {
   PARTNER_EXCHANGE_JOB_ABNORMAL_RETRY_ATTEMPTS,
   PARTNER_EXCHANGE_JOB_WORKER_EXCEPTION,
 } from '../partners/domain/constants/partner-exchange-job.constants';
-import { FeeSettlementCycle } from '../partners/domain/enums/fee-settlement-cycle.enum';
+import { PartnerSettlementCycle } from '../partners/domain/enums/partner-settlement-cycle.enum';
 import { FeeRoundingRule } from '../partners/domain/enums/fee-rounding-rule.enum';
 import { PartnerStatus } from '../partners/domain/enums/partner-status.enum';
 import { KST_TIME_ZONE } from '../../common/utils/kst-range.util';
@@ -103,13 +103,14 @@ const INTEGRITY_LEVELS: Record<PartnerIntegrityCheckId, DashboardCheckLevel> = {
   SHADOWED_POLICY: DashboardCheckLevel.WARNING,
   LIMITED_ABOVE_CONTRACT: DashboardCheckLevel.WARNING,
   LIMITED_ENDING_SOON: DashboardCheckLevel.INFO,
+  SETTLEMENT_POLICY_REVIEW: DashboardCheckLevel.WARNING,
 };
 /** 응답 순서: 위험 → 주의 → 알림 */
 const INTEGRITY_ORDER = Object.values(PartnerIntegrityCheckId).sort(
   (a, b) => LEVEL_RANK[INTEGRITY_LEVELS[a]] - LEVEL_RANK[INTEGRITY_LEVELS[b]],
 );
 
-type PolicyRow = PolicySnapshot & { settlementCycle: FeeSettlementCycle };
+type PolicyRow = PolicySnapshot;
 
 type IntegrityRow = { partner_id: string; count: number; ref_ids: string[] };
 
@@ -637,11 +638,12 @@ export class PartnerDashboardService {
     now = new Date(),
   ): Promise<PartnerDashboardIntegrityResponseDto> {
     const since = new Date(now.getTime() - INTEGRITY_LOOKBACK_MS);
-    const [partners, policies, missingRows, mismatchRows] = await Promise.all([
-      this.loadPartners([PartnerStatus.ACTIVE, PartnerStatus.SUSPENDED]),
-      this.loadPolicies(),
-      this.dataSource.query<IntegrityRow[]>(
-        `
+    const [partners, policies, missingRows, mismatchRows, reviewRows] =
+      await Promise.all([
+        this.loadPartners([PartnerStatus.ACTIVE, PartnerStatus.SUSPENDED]),
+        this.loadPolicies(),
+        this.dataSource.query<IntegrityRow[]>(
+          `
         SELECT e.partner_id AS partner_id,
           COUNT(*)::int AS count,
           (array_agg(e.id::text ORDER BY e.completed_at DESC))[1:${MAX_REF_IDS}] AS ref_ids
@@ -652,10 +654,10 @@ export class PartnerDashboardService {
           AND a.id IS NULL
         GROUP BY e.partner_id
         `,
-        [since],
-      ),
-      this.dataSource.query<IntegrityRow[]>(
-        `
+          [since],
+        ),
+        this.dataSource.query<IntegrityRow[]>(
+          `
         SELECT a.partner_id AS partner_id,
           COUNT(*)::int AS count,
           (array_agg(a.id::text ORDER BY a.accrued_at DESC))[1:${MAX_REF_IDS}] AS ref_ids
@@ -666,9 +668,18 @@ export class PartnerDashboardService {
             OR a.fee_rate_bps <> p.fee_rate_bps)
         GROUP BY a.partner_id
         `,
-        [since],
-      ),
-    ]);
+          [since],
+        ),
+        this.dataSource.query<IntegrityRow[]>(
+          `
+        SELECT sp.partner_id AS partner_id, 1 AS count, ARRAY[sp.id::text] AS ref_ids
+        FROM partner_settlement_policies sp
+        JOIN partners p ON p.id = sp.partner_id
+        WHERE sp.is_current AND sp.requires_review
+          AND p.status IN ('ACTIVE', 'SUSPENDED')
+        `,
+        ),
+      ]);
 
     const nameOf = new Map(partners.map((p) => [p.id, p.name]));
     const checks = new Map<PartnerIntegrityCheckId, PartnerIntegrityCheckDto>();
@@ -691,6 +702,7 @@ export class PartnerDashboardService {
     for (const [id, rows] of [
       [PartnerIntegrityCheckId.FEE_MISSING, missingRows],
       [PartnerIntegrityCheckId.CALC_MISMATCH, mismatchRows],
+      [PartnerIntegrityCheckId.SETTLEMENT_POLICY_REVIEW, reviewRows],
     ] as const) {
       for (const row of rows) {
         add(
@@ -878,47 +890,100 @@ export class PartnerDashboardService {
     };
   }
 
-  /** 받을 돈 (P2, 지금 기준) — 미정산 금액 큰 순 */
+  /**
+   * 받을 돈 (P2, 지금 기준) — 미정산 금액 큰 순.
+   * AD-7 B: 정산서 전 금액 · 이번 정산금(최근 유효 정산서 잔액) · 기존 미납금 · 연체를 나눈다.
+   */
   async getReceivables(
     now = new Date(),
   ): Promise<PartnerDashboardReceivablesResponseDto> {
-    const [rows, policies] = await Promise.all([
-      this.dataSource.query<
-        {
-          partner_id: string;
-          partner_name: string;
-          accrued: string;
-          count: number;
-          oldest_accrued_at: Date | null;
-          settled_total: string;
-        }[]
-      >(
-        `
-        SELECT a.partner_id AS partner_id, p.name AS partner_name,
-          COALESCE(SUM(a.total_fee_amount) FILTER (WHERE a.status::text = 'ACCRUED'), 0)::text AS accrued,
-          (COUNT(*) FILTER (WHERE a.status::text = 'ACCRUED'))::int AS count,
-          MIN(a.accrued_at) FILTER (WHERE a.status::text = 'ACCRUED') AS oldest_accrued_at,
-          COALESCE(SUM(a.total_fee_amount) FILTER (WHERE a.status::text = 'SETTLED'), 0)::text AS settled_total
+    const rows = await this.dataSource.query<
+      {
+        partner_id: string;
+        partner_name: string;
+        accrued: string;
+        count: number;
+        oldest_accrued_at: Date | null;
+        unbilled_amount: string;
+        unbilled_count: number;
+        current_due: string;
+        prior_due: string;
+        overdue_amount: string;
+        earliest_due_at: Date | null;
+        settled_total: string;
+        settlement_cycle: string | null;
+        requires_review: boolean | null;
+      }[]
+    >(
+      `
+      WITH fees AS (
+        SELECT a.partner_id,
+          COALESCE(SUM(a.total_fee_amount) FILTER (WHERE a.status = 'ACCRUED'), 0) AS accrued,
+          COUNT(*) FILTER (WHERE a.status = 'ACCRUED') AS count,
+          MIN(a.accrued_at) FILTER (WHERE a.status = 'ACCRUED') AS oldest_accrued_at,
+          COALESCE(SUM(a.total_fee_amount) FILTER (
+            WHERE a.status = 'ACCRUED' AND i.id IS NULL
+          ), 0) AS unbilled_amount,
+          COUNT(*) FILTER (WHERE a.status = 'ACCRUED' AND i.id IS NULL) AS unbilled_count,
+          COALESCE(SUM(a.total_fee_amount) FILTER (WHERE a.status = 'SETTLED'), 0) AS settled_total
         FROM partner_fee_accruals a
-        JOIN partners p ON p.id = a.partner_id
-        WHERE a.status::text IN ('ACCRUED', 'SETTLED')
-        GROUP BY a.partner_id, p.name
-        `,
+        LEFT JOIN partner_settlement_statement_items i
+          ON i.accrual_id = a.id AND i.released_at IS NULL
+        WHERE a.status IN ('ACCRUED', 'SETTLED')
+        GROUP BY a.partner_id
       ),
-      this.loadPolicies(),
-    ]);
+      ranked AS (
+        SELECT s.partner_id, s.total_amount - s.paid_amount AS outstanding, s.due_at,
+          ROW_NUMBER() OVER (PARTITION BY s.partner_id ORDER BY s.period_end DESC) AS recency
+        FROM partner_settlement_statements s
+        WHERE s.status <> 'VOID'
+      ),
+      dues AS (
+        SELECT partner_id,
+          COALESCE(SUM(outstanding) FILTER (WHERE recency = 1), 0) AS current_due,
+          COALESCE(SUM(outstanding) FILTER (WHERE recency > 1), 0) AS prior_due,
+          COALESCE(SUM(outstanding) FILTER (WHERE outstanding > 0 AND due_at < $1), 0) AS overdue_amount,
+          MIN(due_at) FILTER (WHERE outstanding > 0) AS earliest_due_at
+        FROM ranked
+        GROUP BY partner_id
+      )
+      SELECT p.id AS partner_id, p.name AS partner_name,
+        COALESCE(f.accrued, 0)::text AS accrued,
+        COALESCE(f.count, 0)::int AS count,
+        f.oldest_accrued_at,
+        COALESCE(f.unbilled_amount, 0)::text AS unbilled_amount,
+        COALESCE(f.unbilled_count, 0)::int AS unbilled_count,
+        COALESCE(d.current_due, 0)::text AS current_due,
+        COALESCE(d.prior_due, 0)::text AS prior_due,
+        COALESCE(d.overdue_amount, 0)::text AS overdue_amount,
+        d.earliest_due_at,
+        COALESCE(f.settled_total, 0)::text AS settled_total,
+        sp.cycle AS settlement_cycle,
+        sp.requires_review
+      FROM partners p
+      LEFT JOIN fees f ON f.partner_id = p.id
+      LEFT JOIN dues d ON d.partner_id = p.id
+      LEFT JOIN partner_settlement_policies sp ON sp.partner_id = p.id AND sp.is_current
+      WHERE f.partner_id IS NOT NULL OR d.partner_id IS NOT NULL
+      `,
+      [now],
+    );
 
-    let totalAccrued = 0n;
-    let totalCount = 0;
+    const total = {
+      accrued: 0n,
+      count: 0,
+      unbilledAmount: 0n,
+      currentDue: 0n,
+      priorDue: 0n,
+      overdueAmount: 0n,
+    };
     const items: PartnerReceivableItemDto[] = rows.map((row) => {
-      totalAccrued += BigInt(row.accrued);
-      totalCount += Number(row.count);
-      const partnerPolicies = policies.filter(
-        (p) => p.partnerId === row.partner_id,
-      );
-      const policy =
-        applicablePolicyAt(partnerPolicies, 'CHARGE', now) ??
-        applicablePolicyAt(partnerPolicies, 'REDEEM', now);
+      total.accrued += BigInt(row.accrued);
+      total.count += Number(row.count);
+      total.unbilledAmount += BigInt(row.unbilled_amount);
+      total.currentDue += BigInt(row.current_due);
+      total.priorDue += BigInt(row.prior_due);
+      total.overdueAmount += BigInt(row.overdue_amount);
       return {
         partnerId: row.partner_id,
         partnerName: row.partner_name,
@@ -927,8 +992,19 @@ export class PartnerDashboardService {
         oldestAccruedAt: row.oldest_accrued_at
           ? new Date(row.oldest_accrued_at).toISOString()
           : null,
+        unbilledAmount: row.unbilled_amount,
+        unbilledCount: Number(row.unbilled_count),
+        currentDue: row.current_due,
+        priorDue: row.prior_due,
+        totalDue: (BigInt(row.current_due) + BigInt(row.prior_due)).toString(),
+        overdueAmount: row.overdue_amount,
+        earliestDueAt: row.earliest_due_at
+          ? new Date(row.earliest_due_at).toISOString()
+          : null,
         settledTotal: row.settled_total,
-        settlementCycle: policy?.settlementCycle ?? null,
+        settlementCycle:
+          (row.settlement_cycle as PartnerSettlementCycle) ?? null,
+        requiresReview: row.requires_review ?? false,
       };
     });
     items.sort(
@@ -939,7 +1015,15 @@ export class PartnerDashboardService {
 
     return {
       asOf: now.toISOString(),
-      total: { accrued: totalAccrued.toString(), count: totalCount },
+      total: {
+        accrued: total.accrued.toString(),
+        count: total.count,
+        unbilledAmount: total.unbilledAmount.toString(),
+        currentDue: total.currentDue.toString(),
+        priorDue: total.priorDue.toString(),
+        totalDue: (total.currentDue + total.priorDue).toString(),
+        overdueAmount: total.overdueAmount.toString(),
+      },
       items,
     };
   }
@@ -1339,13 +1423,12 @@ export class PartnerDashboardService {
         effective_to: Date | null;
         is_active: boolean;
         created_at: Date;
-        settlement_cycle: string;
       }[]
     >(
       `
       SELECT id, partner_id, fee_target::text AS fee_target, fee_rate_bps,
         fixed_fee_amount::text AS fixed_fee_amount, effective_from, effective_to,
-        is_active, created_at, settlement_cycle::text AS settlement_cycle
+        is_active, created_at
       FROM partner_fee_policies
       `,
     );
@@ -1359,7 +1442,6 @@ export class PartnerDashboardService {
       effectiveTo: row.effective_to ? new Date(row.effective_to) : null,
       isActive: row.is_active,
       createdAt: new Date(row.created_at),
-      settlementCycle: row.settlement_cycle as FeeSettlementCycle,
     }));
   }
 }

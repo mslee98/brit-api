@@ -60,8 +60,7 @@ export class PartnerDashboardSetupDto {
 
   @ApiProperty({
     example: '0',
-    description:
-      '추가로 REDEEM 가능한 여력 (available + creditLimit - locked)',
+    description: '추가로 REDEEM 가능한 여력 (available + creditLimit - locked)',
   })
   remainingCredit!: string;
 }
@@ -220,9 +219,22 @@ export class PartnerFeeAccrualResponseDto {
   })
   exchangeNumber!: string | null;
 
+  @ApiPropertyOptional({
+    nullable: true,
+    description: '지금 귀속된 정산서 id (AD-7 B, 아직 정산서 전이면 null)',
+  })
+  statementId!: string | null;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    description: '지금 귀속된 정산서 번호',
+  })
+  statementNumber!: string | null;
+
   static from(
     entity: PartnerFeeAccrualEntity,
     exchangeNumber?: string | null,
+    statement?: { id: string; statementNumber: string } | null,
   ): PartnerFeeAccrualResponseDto {
     const dto = new PartnerFeeAccrualResponseDto();
     dto.id = entity.id;
@@ -238,6 +250,8 @@ export class PartnerFeeAccrualResponseDto {
     dto.accruedAt = entity.accruedAt.toISOString();
     dto.settledAt = entity.settledAt?.toISOString() ?? null;
     dto.exchangeNumber = exchangeNumber ?? null;
+    dto.statementId = statement?.id ?? null;
+    dto.statementNumber = statement?.statementNumber ?? null;
     return dto;
   }
 }

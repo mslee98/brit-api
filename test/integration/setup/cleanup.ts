@@ -7,6 +7,13 @@ import { assertIntegrationDatabaseName } from './env';
  * 개발 DB 보호: 시작 시 DB명 assert + 허용 테이블만.
  */
 const TRUNCATE_TABLES = [
+  'partner_settlement_events',
+  'partner_settlement_allocations',
+  'partner_settlement_deposit_files',
+  'partner_settlement_deposits',
+  'partner_settlement_statement_items',
+  'partner_settlement_statements',
+  'partner_settlement_policies',
   'partner_exchange_ops_notes',
   'partner_webhook_deliveries',
   'partner_exchange_attempts',

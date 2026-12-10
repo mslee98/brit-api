@@ -1,0 +1,681 @@
+import { Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
+
+import { buildPaginationMeta } from '../../common/dto/pagination-query.dto';
+import { AuditLogService } from '../admins/audit-log.service';
+import { AuditActionType } from '../admins/domain/enums/audit-action-type.enum';
+import { AuditTargetType } from '../admins/domain/enums/audit-target-type.enum';
+import { addAmount } from '../coins/utils/coin-amount.util';
+import { SETTLEMENT_ITEM_RELEASE_STATEMENT_VOIDED } from './domain/constants/partner-settlement.constants';
+import { PartnerExchangeType } from './domain/enums/partner-exchange-type.enum';
+import { PartnerFeeAccrualStatus } from './domain/enums/partner-fee-accrual-status.enum';
+import { PartnerSettlementAllocationStatus } from './domain/enums/partner-settlement-allocation-status.enum';
+import {
+  PartnerSettlementEntityType,
+  PartnerSettlementEventAction,
+} from './domain/enums/partner-settlement-event.enum';
+import { PartnerSettlementGenerationType } from './domain/enums/partner-settlement-generation-type.enum';
+import { PartnerSettlementStatementStatus } from './domain/enums/partner-settlement-statement-status.enum';
+import {
+  SearchPartnerSettlementStatementsDto,
+  VoidPartnerSettlementStatementDto,
+} from './dto/partner-settlement-request.dto';
+import {
+  PartnerSettlementAllocationResponseDto,
+  PartnerSettlementEventResponseDto,
+  PartnerSettlementPage,
+  PartnerSettlementStatementDetailResponseDto,
+  PartnerSettlementStatementItemResponseDto,
+  PartnerSettlementStatementResponseDto,
+} from './dto/partner-settlement-response.dto';
+import { PartnerDomainException } from './exceptions/partner.exceptions';
+import { PartnerSettlementAllocationEntity } from './infrastructure/entities/partner-settlement-allocation.entity';
+import { PartnerSettlementEventEntity } from './infrastructure/entities/partner-settlement-event.entity';
+import { PartnerSettlementPolicyEntity } from './infrastructure/entities/partner-settlement-policy.entity';
+import { PartnerSettlementStatementItemEntity } from './infrastructure/entities/partner-settlement-statement-item.entity';
+import { PartnerSettlementStatementEntity } from './infrastructure/entities/partner-settlement-statement.entity';
+import { PartnerEntity } from './infrastructure/entities/partner.entity';
+import { ensureCurrentSettlementPolicy } from './partner-settlement-policies.service';
+import {
+  latestClosedPeriod,
+  settlementDueAt,
+  type SettlementPeriod,
+} from './utils/settlement-period.util';
+import {
+  buildSettlementNumber,
+  recordSettlementEvent,
+} from './utils/partner-settlement.util';
+
+type Actor = { userId: string | null; ipAddress: string | null };
+
+type BillableAccrualRow = {
+  id: string;
+  total_fee_amount: string;
+  accrued_at: Date;
+};
+
+/** 정산서 만들기 요청 — 스케줄러는 마감된 기간, 관리자는 기간 끝만 준다 */
+type GenerateRequest =
+  | {
+      type: PartnerSettlementGenerationType.SCHEDULED;
+      period: SettlementPeriod;
+    }
+  | { type: PartnerSettlementGenerationType.MANUAL; periodEnd: Date };
+
+function policySnapshot(
+  policy: PartnerSettlementPolicyEntity,
+): Record<string, unknown> {
+  return {
+    policyId: policy.id,
+    cycle: policy.cycle,
+    weekday: policy.weekday,
+    monthDay: policy.monthDay,
+    intervalDays: policy.intervalDays,
+    anchorDate: policy.anchorDate,
+    cutoffHour: policy.cutoffHour,
+    paymentDueDays: policy.paymentDueDays,
+  };
+}
+
+function statementStatusFor(
+  paidAmount: string,
+  totalAmount: string,
+): PartnerSettlementStatementStatus {
+  const paid = BigInt(paidAmount);
+  if (paid === 0n) {
+    return PartnerSettlementStatementStatus.ISSUED;
+  }
+  return paid < BigInt(totalAmount)
+    ? PartnerSettlementStatementStatus.PARTIALLY_PAID
+    : PartnerSettlementStatementStatus.PAID;
+}
+
+/**
+ * 정산서 (AD-7 B).
+ * - 기간 집계: 기간 끝 이전에 발생한 확정 수수료 중 유효한 정산서에 귀속되지 않은 것 전부.
+ *   기간 시작 이후는 당기, 그 전(늦게 완료·무효로 풀린 건)은 이월.
+ * - 미납금은 그 정산서에 남는다. 새 정산서로 넘기지 않는다.
+ * - 중복 방지: 업체별 advisory lock + `(partner, 기간) WHERE status<>'VOID'` unique
+ *   + 항목 `(accrual) WHERE released_at IS NULL` unique.
+ */
+@Injectable()
+export class PartnerSettlementStatementsService {
+  constructor(
+    @InjectRepository(PartnerEntity)
+    private readonly partnerRepository: Repository<PartnerEntity>,
+    @InjectRepository(PartnerSettlementStatementEntity)
+    private readonly statementRepository: Repository<PartnerSettlementStatementEntity>,
+    private readonly auditLogService: AuditLogService,
+    private readonly dataSource: DataSource,
+  ) {}
+
+  async list(
+    partnerId: string,
+    query: SearchPartnerSettlementStatementsDto,
+    now = new Date(),
+  ): Promise<PartnerSettlementPage<PartnerSettlementStatementResponseDto>> {
+    await this.requirePartner(partnerId);
+    const page = query.page ?? 1;
+    const size = query.size ?? 20;
+    const [rows, totalItems] = await this.statementRepository.findAndCount({
+      where: { partnerId, ...(query.status ? { status: query.status } : {}) },
+      order: { periodEnd: 'DESC', createdAt: 'DESC' },
+      skip: (page - 1) * size,
+      take: size,
+    });
+    return {
+      items: rows.map((row) =>
+        PartnerSettlementStatementResponseDto.from(row, now),
+      ),
+      pagination: buildPaginationMeta(page, size, totalItems),
+    };
+  }
+
+  async getDetail(
+    partnerId: string,
+    statementId: string,
+    now = new Date(),
+  ): Promise<PartnerSettlementStatementDetailResponseDto> {
+    const statement = await this.statementRepository.findOne({
+      where: { id: statementId, partnerId },
+    });
+    if (!statement) {
+      throw PartnerDomainException.settlementStatementNotFound();
+    }
+
+    const itemRows: Array<{
+      id: string;
+      accrual_id: string;
+      partner_exchange_id: string;
+      exchange_number: string | null;
+      exchange_type: PartnerExchangeType;
+      fee_amount: string;
+      accrued_at: Date;
+      is_carried_over: boolean;
+      released_at: Date | null;
+    }> = await this.dataSource.query(
+      `
+        SELECT i.id, i.accrual_id, a.partner_exchange_id, e.exchange_number,
+               a.exchange_type, i.fee_amount::text AS fee_amount, i.accrued_at,
+               i.is_carried_over, i.released_at
+          FROM partner_settlement_statement_items i
+          JOIN partner_fee_accruals a ON a.id = i.accrual_id
+          LEFT JOIN partner_exchanges e ON e.id = a.partner_exchange_id
+         WHERE i.statement_id = $1
+         ORDER BY i.is_carried_over DESC, i.accrued_at ASC, i.id ASC
+      `,
+      [statementId],
+    );
+
+    const allocations = await this.dataSource
+      .getRepository(PartnerSettlementAllocationEntity)
+      .find({ where: { statementId }, order: { createdAt: 'ASC' } });
+    const depositNumbers = await this.depositNumbersOf(
+      allocations.map((row) => row.depositId),
+    );
+
+    const events = await this.dataSource
+      .getRepository(PartnerSettlementEventEntity)
+      .createQueryBuilder('event')
+      .where(
+        `(event.entityType = :statementType AND event.entityId = :statementId)
+         OR (event.entityType = :allocationType AND event.entityId IN (:...allocationIds))`,
+        {
+          statementType: PartnerSettlementEntityType.STATEMENT,
+          statementId,
+          allocationType: PartnerSettlementEntityType.ALLOCATION,
+          // 빈 IN을 피하려고 자리 채움 uuid
+          allocationIds: allocations.length
+            ? allocations.map((row) => row.id)
+            : ['00000000-0000-0000-0000-000000000000'],
+        },
+      )
+      .orderBy('event.createdAt', 'ASC')
+      .getMany();
+
+    const detail = Object.assign(
+      new PartnerSettlementStatementDetailResponseDto(),
+      PartnerSettlementStatementResponseDto.from(statement, now),
+    );
+    detail.items = itemRows.map((row) => {
+      const item = new PartnerSettlementStatementItemResponseDto();
+      item.id = row.id;
+      item.accrualId = row.accrual_id;
+      item.partnerExchangeId = row.partner_exchange_id;
+      item.exchangeNumber = row.exchange_number;
+      item.exchangeType = row.exchange_type;
+      item.feeAmount = row.fee_amount;
+      item.accruedAt = new Date(row.accrued_at).toISOString();
+      item.isCarriedOver = row.is_carried_over;
+      item.releasedAt = row.released_at
+        ? new Date(row.released_at).toISOString()
+        : null;
+      return item;
+    });
+    detail.allocations = allocations.map((row) =>
+      PartnerSettlementAllocationResponseDto.from(row, {
+        depositNumber: depositNumbers.get(row.depositId) ?? null,
+        statementNumber: statement.statementNumber,
+      }),
+    );
+    detail.events = events.map((row) =>
+      PartnerSettlementEventResponseDto.from(row),
+    );
+    return detail;
+  }
+
+  /** 관리자 수동 생성. 기간 시작 = 마지막 유효 정산서 끝 (없으면 가장 오래된 미귀속 수수료) */
+  async createManual(
+    actorUserId: string,
+    partnerId: string,
+    periodEnd: Date,
+    ipAddress: string | null,
+    now = new Date(),
+  ): Promise<PartnerSettlementStatementResponseDto> {
+    await this.requirePartner(partnerId);
+    if (periodEnd.getTime() > now.getTime()) {
+      throw PartnerDomainException.settlementPeriodInvalid();
+    }
+    const statement = await this.generate(
+      partnerId,
+      { type: PartnerSettlementGenerationType.MANUAL, periodEnd },
+      { userId: actorUserId, ipAddress },
+    );
+    return PartnerSettlementStatementResponseDto.from(
+      statement as PartnerSettlementStatementEntity,
+      now,
+    );
+  }
+
+  /**
+   * 스케줄러: 지금 정책 기준 가장 최근 마감 기간의 정산서를 만든다.
+   * 이미 그 기간까지 정산서가 있거나 정산할 수수료가 없으면 null.
+   */
+  async generateScheduled(
+    partnerId: string,
+    now = new Date(),
+  ): Promise<PartnerSettlementStatementEntity | null> {
+    const policy = await this.dataSource.transaction((manager) =>
+      ensureCurrentSettlementPolicy(manager, partnerId),
+    );
+    const period = latestClosedPeriod(policy, now);
+    if (!period) {
+      return null;
+    }
+    return this.generate(
+      partnerId,
+      { type: PartnerSettlementGenerationType.SCHEDULED, period },
+      { userId: null, ipAddress: null },
+    );
+  }
+
+  async voidStatement(
+    actorUserId: string,
+    partnerId: string,
+    statementId: string,
+    dto: VoidPartnerSettlementStatementDto,
+    ipAddress: string | null,
+    now = new Date(),
+  ): Promise<PartnerSettlementStatementResponseDto> {
+    const reason = dto.reason.trim();
+    return this.dataSource.transaction(async (manager) => {
+      const statement = await this.lockStatement(
+        manager,
+        partnerId,
+        statementId,
+      );
+      if (statement.status === PartnerSettlementStatementStatus.VOID) {
+        throw PartnerDomainException.settlementStatementVoided();
+      }
+      const activeAllocations = await manager
+        .getRepository(PartnerSettlementAllocationEntity)
+        .count({
+          where: {
+            statementId,
+            status: PartnerSettlementAllocationStatus.ACTIVE,
+          },
+        });
+      if (activeAllocations > 0) {
+        throw PartnerDomainException.settlementStatementHasAllocations();
+      }
+
+      const fromStatus = statement.status;
+      await manager.getRepository(PartnerSettlementStatementEntity).update(
+        { id: statementId },
+        {
+          status: PartnerSettlementStatementStatus.VOID,
+          paidAt: null,
+          voidedAt: now,
+          voidedByUserId: actorUserId,
+          voidReasonCode: dto.reasonCode,
+          voidReason: reason,
+        },
+      );
+      // 항목을 풀어 두면 다음 정산서가 이월로 가져간다. 귀속 이력은 그대로 남는다.
+      // postgres UPDATE … RETURNING은 [행, 건수]로 돌아온다
+      const [released]: [Array<{ accrual_id: string }>, number] =
+        await manager.query(
+          `
+            UPDATE partner_settlement_statement_items
+               SET released_at = $2, release_reason = $3
+             WHERE statement_id = $1 AND released_at IS NULL
+            RETURNING accrual_id
+          `,
+          [statementId, now, SETTLEMENT_ITEM_RELEASE_STATEMENT_VOIDED],
+        );
+      await this.markAccruals(
+        manager,
+        released.map((row) => row.accrual_id),
+        PartnerFeeAccrualStatus.ACCRUED,
+        null,
+      );
+
+      const afterData = {
+        statementNumber: statement.statementNumber,
+        reasonCode: dto.reasonCode,
+        releasedItemCount: released.length,
+        totalAmount: statement.totalAmount,
+      };
+      await recordSettlementEvent(manager, {
+        partnerId,
+        entityType: PartnerSettlementEntityType.STATEMENT,
+        entityId: statementId,
+        action: PartnerSettlementEventAction.STATEMENT_VOIDED,
+        fromStatus,
+        toStatus: PartnerSettlementStatementStatus.VOID,
+        beforeData: { status: fromStatus },
+        afterData,
+        reason,
+        actorUserId,
+        ipAddress,
+      });
+      await this.auditLogService.writeInTransaction(manager, {
+        actorUserId,
+        actionType: AuditActionType.VOID_PARTNER_SETTLEMENT_STATEMENT,
+        targetType: AuditTargetType.PARTNER_SETTLEMENT_STATEMENT,
+        targetId: statementId,
+        beforeData: { status: fromStatus },
+        afterData: {
+          status: PartnerSettlementStatementStatus.VOID,
+          ...afterData,
+        },
+        reason,
+        ipAddress,
+      });
+
+      const saved = await manager
+        .getRepository(PartnerSettlementStatementEntity)
+        .findOneOrFail({ where: { id: statementId } });
+      return PartnerSettlementStatementResponseDto.from(saved, now);
+    });
+  }
+
+  /** 정산서 행 잠금 (배분·무효 트랜잭션용). 다른 업체 정산서면 없는 것으로 본다 */
+  async lockStatement(
+    manager: EntityManager,
+    partnerId: string,
+    statementId: string,
+  ): Promise<PartnerSettlementStatementEntity> {
+    const statement = await manager
+      .getRepository(PartnerSettlementStatementEntity)
+      .createQueryBuilder('statement')
+      .setLock('pessimistic_write')
+      .where('statement.id = :statementId', { statementId })
+      .andWhere('statement.partnerId = :partnerId', { partnerId })
+      .getOne();
+    if (!statement) {
+      throw PartnerDomainException.settlementStatementNotFound();
+    }
+    return statement;
+  }
+
+  /**
+   * 유효 배분 합으로 입금액·상태를 다시 계산한다. 호출한 쪽이 정산서를 잠근 상태여야 한다.
+   * PAID가 되면 항목 수수료를 SETTLED로, PAID에서 풀리면 ACCRUED로 되돌린다.
+   */
+  async recalculate(
+    manager: EntityManager,
+    statement: PartnerSettlementStatementEntity,
+    actor: Actor,
+    reason: string | null,
+    now: Date,
+  ): Promise<PartnerSettlementStatementEntity> {
+    const [{ paid }]: Array<{ paid: string }> = await manager.query(
+      `
+        SELECT COALESCE(SUM(krw_amount), 0)::text AS paid
+          FROM partner_settlement_allocations
+         WHERE statement_id = $1 AND status = $2
+      `,
+      [statement.id, PartnerSettlementAllocationStatus.ACTIVE],
+    );
+    if (BigInt(paid) > BigInt(statement.totalAmount)) {
+      throw PartnerDomainException.settlementAllocationExceedsStatement();
+    }
+
+    const fromStatus = statement.status;
+    const toStatus = statementStatusFor(paid, statement.totalAmount);
+    const isPaid = toStatus === PartnerSettlementStatementStatus.PAID;
+    const wasPaid = fromStatus === PartnerSettlementStatementStatus.PAID;
+    const paidAt = isPaid ? (wasPaid ? statement.paidAt : now) : null;
+
+    await manager
+      .getRepository(PartnerSettlementStatementEntity)
+      .update(
+        { id: statement.id },
+        { paidAmount: paid, status: toStatus, paidAt },
+      );
+
+    if (isPaid !== wasPaid) {
+      const accrualIds: Array<{ accrual_id: string }> = await manager.query(
+        `
+          SELECT accrual_id FROM partner_settlement_statement_items
+           WHERE statement_id = $1 AND released_at IS NULL
+        `,
+        [statement.id],
+      );
+      await this.markAccruals(
+        manager,
+        accrualIds.map((row) => row.accrual_id),
+        isPaid
+          ? PartnerFeeAccrualStatus.SETTLED
+          : PartnerFeeAccrualStatus.ACCRUED,
+        isPaid ? now : null,
+      );
+    }
+
+    if (fromStatus !== toStatus) {
+      await recordSettlementEvent(manager, {
+        partnerId: statement.partnerId,
+        entityType: PartnerSettlementEntityType.STATEMENT,
+        entityId: statement.id,
+        action: PartnerSettlementEventAction.STATEMENT_STATUS_CHANGED,
+        fromStatus,
+        toStatus,
+        beforeData: { paidAmount: statement.paidAmount },
+        afterData: { paidAmount: paid },
+        reason,
+        actorUserId: actor.userId,
+        ipAddress: actor.ipAddress,
+      });
+    }
+
+    statement.paidAmount = paid;
+    statement.status = toStatus;
+    statement.paidAt = paidAt;
+    return statement;
+  }
+
+  private async generate(
+    partnerId: string,
+    request: GenerateRequest,
+    actor: Actor,
+  ): Promise<PartnerSettlementStatementEntity | null> {
+    const isManual = request.type === PartnerSettlementGenerationType.MANUAL;
+    const periodEnd = isManual ? request.periodEnd : request.period.end;
+
+    return this.dataSource.transaction(async (manager) => {
+      // 같은 업체 정산서 만들기는 한 번에 하나 — 기간·이월 계산이 서로 엇갈리지 않게
+      await manager.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
+        `partner-settlement:${partnerId}`,
+      ]);
+      const policy = await ensureCurrentSettlementPolicy(manager, partnerId);
+
+      const last = await manager
+        .getRepository(PartnerSettlementStatementEntity)
+        .createQueryBuilder('statement')
+        .where('statement.partnerId = :partnerId', { partnerId })
+        .andWhere('statement.status <> :void', {
+          void: PartnerSettlementStatementStatus.VOID,
+        })
+        .orderBy('statement.periodEnd', 'DESC')
+        .getOne();
+      if (last && last.periodEnd.getTime() >= periodEnd.getTime()) {
+        if (isManual) {
+          throw PartnerDomainException.settlementPeriodInvalid();
+        }
+        return null;
+      }
+
+      // 기간 끝 전 확정 수수료 중 유효한 귀속이 없는 것 — 행 잠금으로 동시 귀속을 막는다
+      const billable: BillableAccrualRow[] = await manager.query(
+        `
+          SELECT a.id, a.total_fee_amount::text AS total_fee_amount, a.accrued_at
+            FROM partner_fee_accruals a
+           WHERE a.partner_id = $1
+             AND a.status = $2
+             AND a.accrued_at < $3
+             AND NOT EXISTS (
+               SELECT 1 FROM partner_settlement_statement_items i
+                WHERE i.accrual_id = a.id AND i.released_at IS NULL
+             )
+           ORDER BY a.accrued_at ASC, a.id ASC
+           FOR UPDATE OF a
+        `,
+        [partnerId, PartnerFeeAccrualStatus.ACCRUED, periodEnd],
+      );
+      if (billable.length === 0) {
+        if (isManual) {
+          throw PartnerDomainException.settlementNothingToBill();
+        }
+        return null;
+      }
+
+      // 기간 시작 — 수동: 마지막 유효 정산서 끝(처음이면 가장 오래된 미귀속 수수료).
+      // 스케줄러: 마감 기간 시작, 단 마지막 정산서 끝보다 앞서지 않게 (정책을 바꾼 직후 등).
+      // 이 시작보다 앞선 미귀속 수수료는 이월로 들어간다.
+      let periodStart: Date;
+      if (isManual) {
+        periodStart = new Date(
+          last ? last.periodEnd : new Date(billable[0].accrued_at),
+        );
+      } else {
+        const naturalStart = request.period.start.getTime();
+        periodStart = new Date(
+          last
+            ? Math.max(naturalStart, last.periodEnd.getTime())
+            : naturalStart,
+        );
+      }
+
+      let currentCount = 0;
+      let currentAmount = '0';
+      let carriedCount = 0;
+      let carriedAmount = '0';
+      const items = billable.map((row) => {
+        const accruedAt = new Date(row.accrued_at);
+        const isCarriedOver = accruedAt.getTime() < periodStart.getTime();
+        if (isCarriedOver) {
+          carriedCount += 1;
+          carriedAmount = addAmount(carriedAmount, row.total_fee_amount);
+        } else {
+          currentCount += 1;
+          currentAmount = addAmount(currentAmount, row.total_fee_amount);
+        }
+        return {
+          accrualId: row.id,
+          feeAmount: row.total_fee_amount,
+          accruedAt,
+          isCarriedOver,
+        };
+      });
+
+      const statementRepository = manager.getRepository(
+        PartnerSettlementStatementEntity,
+      );
+      const statement = await statementRepository.save(
+        statementRepository.create({
+          statementNumber: buildSettlementNumber('PS', periodEnd),
+          partnerId,
+          settlementPolicyId: policy.id,
+          policySnapshot: policySnapshot(policy),
+          periodStart,
+          periodEnd,
+          dueAt: settlementDueAt(periodEnd, policy.paymentDueDays),
+          generationType: request.type,
+          currentCount,
+          currentAmount,
+          carriedCount,
+          carriedAmount,
+          totalAmount: addAmount(currentAmount, carriedAmount),
+          paidAmount: '0',
+          status: PartnerSettlementStatementStatus.ISSUED,
+          paidAt: null,
+          voidedAt: null,
+          voidedByUserId: null,
+          voidReasonCode: null,
+          voidReason: null,
+          createdByUserId: actor.userId,
+        }),
+      );
+
+      const itemRepository = manager.getRepository(
+        PartnerSettlementStatementItemEntity,
+      );
+      await itemRepository.insert(
+        items.map((item) =>
+          itemRepository.create({
+            statementId: statement.id,
+            partnerId,
+            ...item,
+            releasedAt: null,
+            releaseReason: null,
+          }),
+        ),
+      );
+
+      const afterData = {
+        statementNumber: statement.statementNumber,
+        periodStart: periodStart.toISOString(),
+        periodEnd: periodEnd.toISOString(),
+        currentCount,
+        currentAmount,
+        carriedCount,
+        carriedAmount,
+        totalAmount: statement.totalAmount,
+        generationType: request.type,
+      };
+      await recordSettlementEvent(manager, {
+        partnerId,
+        entityType: PartnerSettlementEntityType.STATEMENT,
+        entityId: statement.id,
+        action: PartnerSettlementEventAction.STATEMENT_CREATED,
+        toStatus: statement.status,
+        afterData,
+        actorUserId: actor.userId,
+        ipAddress: actor.ipAddress,
+      });
+      if (actor.userId) {
+        await this.auditLogService.writeInTransaction(manager, {
+          actorUserId: actor.userId,
+          actionType: AuditActionType.CREATE_PARTNER_SETTLEMENT_STATEMENT,
+          targetType: AuditTargetType.PARTNER_SETTLEMENT_STATEMENT,
+          targetId: statement.id,
+          beforeData: null,
+          afterData,
+          reason: null,
+          ipAddress: actor.ipAddress,
+        });
+      }
+      return statement;
+    });
+  }
+
+  private async markAccruals(
+    manager: EntityManager,
+    accrualIds: string[],
+    status: PartnerFeeAccrualStatus,
+    settledAt: Date | null,
+  ): Promise<void> {
+    if (accrualIds.length === 0) {
+      return;
+    }
+    await manager.query(
+      `UPDATE partner_fee_accruals SET status = $2, settled_at = $3 WHERE id = ANY($1::uuid[])`,
+      [accrualIds, status, settledAt],
+    );
+  }
+
+  private async depositNumbersOf(
+    depositIds: string[],
+  ): Promise<Map<string, string>> {
+    if (depositIds.length === 0) {
+      return new Map();
+    }
+    const rows: Array<{ id: string; deposit_number: string }> =
+      await this.dataSource.query(
+        `SELECT id, deposit_number FROM partner_settlement_deposits WHERE id = ANY($1::uuid[])`,
+        [[...new Set(depositIds)]],
+      );
+    return new Map(rows.map((row) => [row.id, row.deposit_number]));
+  }
+
+  private async requirePartner(partnerId: string): Promise<void> {
+    const exists = await this.partnerRepository.exists({
+      where: { id: partnerId },
+    });
+    if (!exists) {
+      throw PartnerDomainException.notFound();
+    }
+  }
+}

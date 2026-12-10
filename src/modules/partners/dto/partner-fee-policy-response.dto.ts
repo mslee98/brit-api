@@ -1,7 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 import { FeeRoundingRule } from '../domain/enums/fee-rounding-rule.enum';
-import { FeeSettlementCycle } from '../domain/enums/fee-settlement-cycle.enum';
 import { PartnerFeeTarget } from '../domain/enums/partner-fee-target.enum';
 import { PartnerFeePolicyEntity } from '../infrastructure/entities/partner-fee-policy.entity';
 
@@ -23,15 +22,6 @@ export class PartnerFeePolicyResponseDto {
 
   @ApiProperty({ enum: FeeRoundingRule })
   roundingRule!: FeeRoundingRule;
-
-  @ApiProperty({ enum: FeeSettlementCycle })
-  settlementCycle!: FeeSettlementCycle;
-
-  @ApiPropertyOptional({ nullable: true })
-  settlementWeekday!: number | null;
-
-  @ApiProperty()
-  paymentDueDays!: number;
 
   @ApiProperty()
   effectiveFrom!: string;
@@ -59,9 +49,6 @@ export class PartnerFeePolicyResponseDto {
     dto.feeRateBps = entity.feeRateBps;
     dto.fixedFeeAmount = entity.fixedFeeAmount;
     dto.roundingRule = entity.roundingRule;
-    dto.settlementCycle = entity.settlementCycle;
-    dto.settlementWeekday = entity.settlementWeekday;
-    dto.paymentDueDays = entity.paymentDueDays;
     dto.effectiveFrom = entity.effectiveFrom.toISOString();
     dto.effectiveTo = entity.effectiveTo?.toISOString() ?? null;
     dto.isActive = entity.isActive;

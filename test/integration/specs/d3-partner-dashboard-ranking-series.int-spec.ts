@@ -131,7 +131,16 @@ describe('D3 업체 대시보드 ranking · receivables · series · limited-pol
 
     // P2 받을 돈
     const receivables = await service.getReceivables(NOW);
-    expect(receivables.total).toEqual({ accrued: '170', count: 2 });
+    // 정산서가 아직 없으니 미정산은 전부 '정산서 전'
+    expect(receivables.total).toEqual({
+      accrued: '170',
+      count: 2,
+      unbilledAmount: '170',
+      currentDue: '0',
+      priorDue: '0',
+      totalDue: '0',
+      overdueAmount: '0',
+    });
     expect(receivables.items).toEqual([
       expect.objectContaining({
         partnerId: shop.partner.id,
@@ -139,7 +148,11 @@ describe('D3 업체 대시보드 ranking · receivables · series · limited-pol
         count: 2,
         oldestAccruedAt: '2026-12-08T03:00:00.000Z',
         settledTotal: '30',
-        settlementCycle: 'WEEKLY',
+        unbilledAmount: '170',
+        unbilledCount: 2,
+        // 정산 주기는 업체 정산 정책에서 온다 (AD-7 B). fixture는 정책 행을 만들지 않는다
+        settlementCycle: null,
+        requiresReview: false,
       }),
     ]);
 

@@ -49,6 +49,13 @@ import { PartnerPaymentIntentEntity } from '../modules/partners/infrastructure/e
 import { PartnerExchangeOpsNoteEntity } from '../modules/partners/infrastructure/entities/partner-exchange-ops-note.entity';
 import { PartnerWebhookDeliveryEntity } from '../modules/partners/infrastructure/entities/partner-webhook-delivery.entity';
 import { PartnerFeeAccrualEntity } from '../modules/partners/infrastructure/entities/partner-fee-accrual.entity';
+import { PartnerSettlementPolicyEntity } from '../modules/partners/infrastructure/entities/partner-settlement-policy.entity';
+import { PartnerSettlementStatementEntity } from '../modules/partners/infrastructure/entities/partner-settlement-statement.entity';
+import { PartnerSettlementStatementItemEntity } from '../modules/partners/infrastructure/entities/partner-settlement-statement-item.entity';
+import { PartnerSettlementDepositEntity } from '../modules/partners/infrastructure/entities/partner-settlement-deposit.entity';
+import { PartnerSettlementDepositFileEntity } from '../modules/partners/infrastructure/entities/partner-settlement-deposit-file.entity';
+import { PartnerSettlementAllocationEntity } from '../modules/partners/infrastructure/entities/partner-settlement-allocation.entity';
+import { PartnerSettlementEventEntity } from '../modules/partners/infrastructure/entities/partner-settlement-event.entity';
 import { PartnerFeePolicyEntity } from '../modules/partners/infrastructure/entities/partner-fee-policy.entity';
 import { PartnerMemberEntity } from '../modules/partners/infrastructure/entities/partner-member.entity';
 import { PartnerEntity } from '../modules/partners/infrastructure/entities/partner.entity';
@@ -111,6 +118,13 @@ export const TYPEORM_ENTITIES = [
   PartnerExchangeOpsNoteEntity,
   PartnerFeePolicyEntity,
   PartnerFeeAccrualEntity,
+  PartnerSettlementPolicyEntity,
+  PartnerSettlementStatementEntity,
+  PartnerSettlementStatementItemEntity,
+  PartnerSettlementDepositEntity,
+  PartnerSettlementDepositFileEntity,
+  PartnerSettlementAllocationEntity,
+  PartnerSettlementEventEntity,
   PartnerCoinWalletEntity,
   PartnerCoinLedgerEntryEntity,
 ];
