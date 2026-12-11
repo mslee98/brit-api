@@ -324,6 +324,7 @@ export class PartnerReconciliationService {
         attemptType: a.attemptType,
         result: a.result,
         partnerStatus: a.partnerStatus,
+        partnerTransactionId: a.partnerTransactionId,
         httpStatus: a.httpStatus,
         errorCode: a.errorCode,
         errorMessage: a.errorMessage,
