@@ -108,7 +108,7 @@ Admin 준비: `POST .../assets`, `POST .../user-links`, 해제 `POST .../user-li
 
 **이력**: `partner_settlement_events`(정책·정산서·입금·배분의 action, from/to 상태, before/after, 사유, actor, ip)와 관리자 작업은 `audit_logs`(`*_PARTNER_SETTLEMENT_*`)에 같이 남긴다.
 
-**스키마 동기화**: 앱은 아직 `synchronize: true`로 뜬다. TypeORM은 엔티티에 없는 인덱스·CHECK·FK를 지우므로, 정산 엔티티 8개는 마이그레이션의 CHECK(`@Check`)·부분 unique 인덱스(`@Index … where`)·FK(`@ManyToOne` + `foreignKeyConstraintName`, 조회에는 쓰지 않음)·기본값을 **같은 이름으로** 선언한다. 마이그레이션을 다 돌린 DB에서 synchronize가 정산 테이블에 내는 SQL은 0건이어야 한다 — 제약을 추가·변경할 때 마이그레이션과 엔티티를 같이 고친다. 다른 모듈의 마이그레이션 전용 제약은 아직 같은 위험이 있다.
+**스키마 동기화**: 앱은 `synchronize: false` + 기동 시 마이그레이션 적용(`migrationsRun`)이다(`docs/p0/README.md`). 그 전에 켜져 있던 synchronize가 엔티티에 없는 인덱스·CHECK·FK를 지웠기 때문에, 정산 엔티티 8개는 마이그레이션의 CHECK(`@Check`)·부분 unique 인덱스(`@Index … where`)·FK(`@ManyToOne` + `foreignKeyConstraintName`, 조회에는 쓰지 않음)·기본값을 **같은 이름으로** 선언한다. 마이그레이션을 다 돌린 DB에서 synchronize가 정산 테이블에 내는 SQL은 0건이어야 한다 — 제약을 추가·변경할 때 마이그레이션과 엔티티를 같이 고친다.
 
 | 메서드 | 경로 (`/v1/admin/partners/:partnerId/…`) | 권한 |
 |---|---|---|

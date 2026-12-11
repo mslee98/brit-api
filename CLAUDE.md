@@ -14,7 +14,7 @@ npm test                   # 단위 테스트 (jest)
 npm run test:int           # Postgres 통합 테스트 (docker-compose.test.yml)
 npx tsc --noEmit -p tsconfig.json   # spec 포함 타입 체크
 npm run lint
-npm run migration:generate / migration:run
+npm run migration:generate / migration:run   # 앱도 기동 시 밀린 마이그레이션을 적용한다 (synchronize 없음)
 ```
 
 ## 코딩 전에 문서부터 (P0 구현 메모)

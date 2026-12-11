@@ -23,6 +23,7 @@ export default new DataSource({
   database: process.env.DATABASE_NAME,
   entities: TYPEORM_ENTITIES,
   migrations: ['src/database/migrations/*.ts'],
-  synchronize: true,
+  // CLI(migration:run·generate)도 synchronize 없이 마이그레이션만 다룬다
+  synchronize: false,
   logging: process.env.NODE_ENV !== 'production',
 });

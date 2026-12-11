@@ -46,7 +46,7 @@ Service 중복 확인과 별도로 Unique Index 필수. 동시 요청은 DB Uniq
 
 ## 마이그레이션
 
-운영 `synchronize: true` 금지. Entity 변경은 Migration.
+`synchronize: true`는 어떤 환경에서도 금지(엔티티에 없는 제약·인덱스를 지운다). Entity 변경은 Migration — 앱은 기동 시 `migrationsRun`으로 적용한다.
 기존 데이터 있는 컬럼 NOT NULL 직추가 금지: Nullable 추가 → Backfill → 검증 → NOT NULL.
 
 ## 로깅·설정

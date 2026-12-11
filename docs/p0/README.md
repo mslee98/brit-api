@@ -90,5 +90,5 @@ throw TradeDomainException.invalidStatus();
 1. 기존 같은 도메인 파일의 폴더·예외·DTO `from()` 패턴을 먼저 본다.
 2. 상태 전이는 “덮어쓰기”가 아니라 허용 전이를 검사한다.
 3. 여러 테이블이면 Service에서 `dataSource.transaction`.
-4. Entity 변경 시 migration을 같이 둔다. (로컬 `synchronize: true`가 켜져 있어도 운영 전제는 migration.)
+4. Entity 변경 시 migration을 같이 둔다. 앱·CLI 모두 `synchronize: false`이고, 앱은 기동할 때 밀린 마이그레이션을 적용한다(`migrationsRun`, `dist/database/migrations/*.js`). 엔티티의 테이블·컬럼·enum 값이 마이그레이션 결과에 다 있는지는 통합 테스트 `s1-schema-matches-entities`가 확인한다.
 5. 완료된 P2P/원장 행을 UPDATE/DELETE로 “고치지” 않는다. 보정은 새 ledger / 분쟁.
