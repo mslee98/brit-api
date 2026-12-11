@@ -1368,6 +1368,14 @@ export class TradeService {
           trade.sellerUserId,
         ]),
       ]);
+    // 분쟁 담당자는 배정된 경우에만 이름을 한 번 더 찾는다
+    let assignedAdminName: string | null = null;
+    if (dispute?.assignedAdminUserId) {
+      const admins = await this.userService.getAdminPartySummaries([
+        dispute.assignedAdminUserId,
+      ]);
+      assignedAdminName = admins.get(dispute.assignedAdminUserId)?.name ?? null;
+    }
 
     return {
       id: trade.id,
@@ -1399,7 +1407,9 @@ export class TradeService {
         returnedAmount: lot.returnedAmount,
       })),
       events: events.map((event) => this.toAdminTradeEvent(event)),
-      dispute: dispute ? this.toAdminTradeDispute(dispute) : null,
+      dispute: dispute
+        ? this.toAdminTradeDispute(dispute, assignedAdminName)
+        : null,
       buyerPaymentDueAt: trade.buyerPaymentDueAt,
       buyerPaymentTimeoutSeconds: trade.buyerPaymentTimeoutSeconds,
       sellerConfirmationDueAt: trade.sellerConfirmationDueAt,
@@ -3093,7 +3103,10 @@ export class TradeService {
     }
   }
 
-  private toAdminTradeDispute(dispute: TradeDisputeEntity): AdminTradeDisputeDto {
+  private toAdminTradeDispute(
+    dispute: TradeDisputeEntity,
+    assignedAdminName: string | null,
+  ): AdminTradeDisputeDto {
     return {
       id: dispute.id,
       disputeNumber: dispute.disputeNumber,
@@ -3102,6 +3115,7 @@ export class TradeService {
       reasonCode: dispute.reasonCode,
       requestedAt: dispute.requestedAt,
       assignedAdminUserId: dispute.assignedAdminUserId,
+      assignedAdminName,
       assignedAt: dispute.assignedAt,
     };
   }

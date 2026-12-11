@@ -128,6 +128,9 @@ export class AdminTradeDisputeDto {
   @ApiPropertyOptional({ nullable: true })
   assignedAdminUserId!: string | null;
 
+  @ApiPropertyOptional({ nullable: true, description: '담당 관리자 이름' })
+  assignedAdminName!: string | null;
+
   @ApiPropertyOptional({ nullable: true })
   assignedAt!: Date | null;
 }
