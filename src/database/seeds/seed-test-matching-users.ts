@@ -119,7 +119,9 @@ async function ensureSellerUser(
       `UPDATE user_profiles SET pin_hash = $2 WHERE user_id = $1`,
       [existingId, pinHash],
     );
-    console.log(`[seed:test-matching] user exists: ${seller.loginId} (${existingId})`);
+    console.log(
+      `[seed:test-matching] user exists: ${seller.loginId} (${existingId})`,
+    );
     return existingId;
   }
 
@@ -232,7 +234,9 @@ async function ensureSellerUser(
     [userId],
   );
 
-  console.log(`[seed:test-matching] created user: ${seller.loginId} (${userId})`);
+  console.log(
+    `[seed:test-matching] created user: ${seller.loginId} (${userId})`,
+  );
   return userId;
 }
 
@@ -305,8 +309,7 @@ async function seedTestMatchingUsers(): Promise<void> {
     );
   }
 
-  const password =
-    process.env.SEED_TEST_PASSWORD?.trim() || DEFAULT_PASSWORD;
+  const password = process.env.SEED_TEST_PASSWORD?.trim() || DEFAULT_PASSWORD;
   if (!password) {
     throw new Error('비밀번호가 비어 있습니다.');
   }
@@ -390,8 +393,12 @@ async function seedTestMatchingUsers(): Promise<void> {
     console.log('[seed:test-matching] done');
     console.log(`  password : ${password}`);
     console.log(`  pin      : ${PIN}`);
-    console.log('  buyers   : test01 로 30만원 구매 시 5건 listFocused 확인 가능');
-    console.log('  sellers  : test02(27만) test03(28만) test04(29만) test05(30만) test06(31만)');
+    console.log(
+      '  buyers   : test01 로 30만원 구매 시 5건 listFocused 확인 가능',
+    );
+    console.log(
+      '  sellers  : test02(27만) test03(28만) test04(29만) test05(30만) test06(31만)',
+    );
   } finally {
     await app.close();
     await dataSource.destroy();
