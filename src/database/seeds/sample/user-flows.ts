@@ -223,7 +223,8 @@ async function seedSupportConversations(
     const conversation = await support.openOrResumeConversation(u[loginId], {
       topic,
       tradeId,
-      source: 'seed',
+      // 앱이 실제로 보내는 유입 값 — 거래 문의는 거래 상세, 나머지는 고객센터 홈
+      source: tradeId ? 'transaction-detail' : 'support-hub',
     });
     await support.postMyMessage(u[loginId], conversation.id, { body });
     return conversation.id;

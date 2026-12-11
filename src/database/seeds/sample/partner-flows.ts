@@ -13,6 +13,7 @@ import { PartnerClientType } from '../../../modules/partners/domain/enums/partne
 import { PartnerExchangeAttemptResult } from '../../../modules/partners/domain/enums/partner-exchange-attempt-result.enum';
 import { PartnerExchangeAttemptType } from '../../../modules/partners/domain/enums/partner-exchange-attempt-type.enum';
 import { PartnerExchangeJobStatus } from '../../../modules/partners/domain/enums/partner-exchange-job-status.enum';
+import { PartnerExchangeJobType } from '../../../modules/partners/domain/enums/partner-exchange-job-type.enum';
 import { PartnerExchangeStatus } from '../../../modules/partners/domain/enums/partner-exchange-status.enum';
 import { PartnerExchangeType } from '../../../modules/partners/domain/enums/partner-exchange-type.enum';
 import { PartnerExternalResultStatus } from '../../../modules/partners/domain/enums/partner-external-result-status.enum';
@@ -36,6 +37,8 @@ import { PartnersService } from '../../../modules/partners/partners.service';
 import { SAMPLE_PIN, type SampleContext } from './accounts';
 
 const REASON = '샘플 데이터';
+/** 업체 등록 시각 — 과거 이력(2026-01-01~)보다 앞서야 화면이 자연스럽다 */
+const PARTNER_CREATED_AT = '2025-12-15T10:00:00+09:00';
 const SAMPLE_SHOP_ORIGIN = 'http://localhost:5176';
 const SAMPLE_SHOP_SERVER = 'http://localhost:5180';
 const DEMOMALL_OLD = 'http://localhost:5191';
@@ -245,7 +248,42 @@ export async function setupPartners(
         partnerUserKey: partnerUserKeyOf(loginId),
       });
     }
+    await backdatePartnerSetup(dataSource, partner.id, spec);
   }
+}
+
+/**
+ * 서비스는 등록 시각을 now로 찍는다 — 과거 이력과 맞게 업체·연동 키·수수료 정책을 등록 시각으로,
+ * 정산 정책은 정산 시작 시각으로 옮긴다(첫 정책 = 시작 시각, 바꾼 정책 = 그 직후).
+ */
+async function backdatePartnerSetup(
+  dataSource: DataSource,
+  partnerId: string,
+  spec: PartnerSpec,
+): Promise<void> {
+  for (const table of [
+    'partners',
+    'partner_clients',
+    'partner_assets',
+    'partner_coin_wallets',
+    'partner_fee_policies',
+  ]) {
+    const idColumn = table === 'partners' ? 'id' : 'partner_id';
+    await dataSource.query(
+      `UPDATE ${table} SET created_at = $2, updated_at = $2 WHERE ${idColumn} = $1`,
+      [partnerId, PARTNER_CREATED_AT],
+    );
+  }
+  await dataSource.query(
+    `UPDATE partner_members SET created_at = $2, updated_at = $2, joined_at = $2 WHERE partner_id = $1`,
+    [partnerId, PARTNER_CREATED_AT],
+  );
+  await dataSource.query(
+    `UPDATE partner_settlement_policies
+        SET created_at = CASE WHEN is_current THEN $2::timestamptz + interval '1 minute' ELSE $2::timestamptz END
+      WHERE partner_id = $1`,
+    [partnerId, spec.settlementStartedAt],
+  );
 }
 
 function required(value: string | null, label: string): string {
@@ -539,18 +577,28 @@ async function runExchange(
   // 워커가 업체 서버를 부르지 않게 작업을 끝난 상태로 둔다
   await dataSource.query(
     `UPDATE partner_exchange_jobs SET status = $2, completed_at = now() WHERE partner_exchange_id = $1`,
-    [
-      exchangeId,
-      input.isMissingEvidence
-        ? PartnerExchangeJobStatus.FAILED
-        : PartnerExchangeJobStatus.COMPLETED,
-    ],
+    [exchangeId, PartnerExchangeJobStatus.COMPLETED],
   );
 
   if (input.type === PartnerExchangeType.CHARGE) {
     await settlementService.commit(exchangeId);
   } else {
     await settlementService.commitRedeem(exchangeId);
+  }
+  if (input.isMissingEvidence) {
+    // 워커가 증빙 없는 확정을 만나면 결과 확인 대기(MANUAL_REVIEW·상태 조회)로 미룬다 — 같은 모양으로 둔다.
+    // 다음 조회는 하루 뒤로 잡아 테스트 중에 저절로 풀리지 않게 한다
+    await dataSource.query(
+      `UPDATE partner_exchange_jobs
+          SET status = $2, job_type = $3, last_error_code = 'RECONCILIATION_REQUIRED',
+              attempt_count = 1, completed_at = NULL, next_run_at = now() + interval '1 day'
+        WHERE partner_exchange_id = $1`,
+      [
+        exchangeId,
+        PartnerExchangeJobStatus.MANUAL_REVIEW,
+        PartnerExchangeJobType.STATUS_SYNC,
+      ],
+    );
   }
   return exchangeId;
 }
