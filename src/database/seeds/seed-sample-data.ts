@@ -1,4 +1,6 @@
+import { connect } from 'node:net';
 import { NestFactory } from '@nestjs/core';
+import { DataSource } from 'typeorm';
 import { SchedulerRegistry } from '@nestjs/schedule';
 
 import { AppModule } from '../../app.module';
@@ -40,6 +42,17 @@ function requireEnv(name: string): string {
   return value;
 }
 
+function isPortOpen(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ port, host: '127.0.0.1' });
+    socket.once('connect', () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once('error', () => resolve(false));
+  });
+}
+
 async function seedSampleData(): Promise<void> {
   if ((process.env.NODE_ENV ?? 'development') === 'production') {
     throw new Error('운영 환경에서는 샘플 데이터를 넣지 않아요.');
@@ -55,10 +68,16 @@ async function seedSampleData(): Promise<void> {
   const identityPepper = requireEnv('IDENTITY_PEPPER');
   const password = process.env.SEED_SAMPLE_PASSWORD?.trim() || DEFAULT_PASSWORD;
 
-  console.log(
-    `${TAG} API 서버가 떠 있으면 먼저 꺼 주세요 — 서버 워커가 시드와 겹쳐요.`,
-  );
+  // 떠 있는 서버의 워커가 시드와 겹치면 상태가 꼬인다
+  const apiPort = Number(process.env.PORT ?? 3000);
+  if (await isPortOpen(apiPort)) {
+    throw new Error(
+      `API 서버가 ${apiPort}번 포트에서 떠 있어요. 서버를 끄고 다시 실행해 주세요.`,
+    );
+  }
 
+  // 시드는 쿼리가 수천 개라 SQL 로그를 끄고 오류만 남긴다
+  dataSource.setOptions({ logging: ['error'] });
   await dataSource.initialize();
   // 앱의 migrationsRun은 빌드 결과(*.js)만 보므로 ts-node에서는 여기서 직접 적용한다
   await dataSource.runMigrations({ transaction: 'each' });
@@ -69,6 +88,7 @@ async function seedSampleData(): Promise<void> {
   const app = await NestFactory.createApplicationContext(AppModule, {
     logger: ['error', 'warn'],
   });
+  app.get(DataSource).setOptions({ logging: ['error'] });
   // 워커가 시드 도중 상태를 바꾸지 않게 스케줄을 모두 멈춘다
   const scheduler = app.get(SchedulerRegistry);
   scheduler.getIntervals().forEach((name) => scheduler.deleteInterval(name));

@@ -18,7 +18,8 @@ import { CoinSourceType } from '../../modules/coins/domain/enums/coin-source-typ
 import { SellOrderService } from '../../modules/orders/sell-order.service';
 import dataSource from '../data-source';
 
-const DEFAULT_PASSWORD = '공통12!@';
+// 「공통12!@」를 영문 자판으로 친 값 — 로그인 DTO는 8자 이상이다
+const DEFAULT_PASSWORD = 'rhdxhd12!@';
 const PIN = '611390';
 const BANK_CODE = '090';
 

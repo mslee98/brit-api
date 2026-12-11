@@ -23,7 +23,7 @@ npm run start:dev
 ## 로컬 샘플 데이터
 
 ```bash
-npm run seed:sample   # API 서버를 끄고 실행
+npm run seed:sample   # API 서버(PORT, 기본 3000)가 떠 있으면 실행을 거부해요
 ```
 
 - 개발 DB(`brit`)를 `migrations`·`banks`만 남기고 비운 뒤 다시 채워요. 운영 환경이거나 DB 이름이 `brit`가 아니면 실행을 거부해요. 실행할 때마다 오늘 기준으로 다시 만들어요.

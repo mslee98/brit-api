@@ -1,6 +1,10 @@
 import type { INestApplicationContext } from '@nestjs/common';
 import type { DataSource } from 'typeorm';
 
+import {
+  PartnerSettlementEntityType,
+  PartnerSettlementEventAction,
+} from '../../../modules/partners/domain/enums/partner-settlement-event.enum';
 import { FeeRoundingRule } from '../../../modules/partners/domain/enums/fee-rounding-rule.enum';
 import { PartnerClientEnvironment } from '../../../modules/partners/domain/enums/partner-client-environment.enum';
 import { PartnerClientProcessingModel } from '../../../modules/partners/domain/enums/partner-client-processing-model.enum';
@@ -263,6 +267,32 @@ type StatementRow = {
   period_end: Date;
 };
 
+/** 서비스는 발행 시각을 DB 기본값(now)으로 찍는다 — 스케줄러가 돌았을 시각으로 맞춘다 */
+async function backdateStatements(
+  dataSource: DataSource,
+  statementIds: string[],
+  issuedAt: Date,
+): Promise<void> {
+  await dataSource.query(
+    `UPDATE partner_settlement_statements SET created_at = $2, updated_at = $2 WHERE id = ANY($1)`,
+    [statementIds, issuedAt],
+  );
+  await dataSource.query(
+    `UPDATE partner_settlement_statement_items SET created_at = $2 WHERE statement_id = ANY($1)`,
+    [statementIds, issuedAt],
+  );
+  await dataSource.query(
+    `UPDATE partner_settlement_events SET created_at = $2
+      WHERE entity_type = $3 AND action = $4 AND entity_id = ANY($1)`,
+    [
+      statementIds,
+      issuedAt,
+      PartnerSettlementEntityType.STATEMENT,
+      PartnerSettlementEventAction.STATEMENT_CREATED,
+    ],
+  );
+}
+
 /** 과거 수수료로 정산서를 만들고, 입금·배분·반환·증빙까지 남긴다 */
 export async function seedSettlements(
   app: INestApplicationContext,
@@ -281,7 +311,18 @@ export async function seedSettlements(
     const firstRunAt =
       new Date(spec.settlementStartedAt).getTime() + 10 * 60_000;
     for (let at = firstRunAt; at < ctx.now.getTime(); at += dayMs) {
-      await statementsService.generateScheduled(partnerId, new Date(at));
+      const issuedAt = new Date(at);
+      const created = await statementsService.generateScheduled(
+        partnerId,
+        issuedAt,
+      );
+      if (created.length > 0) {
+        await backdateStatements(
+          dataSource,
+          created.map((statement) => statement.id),
+          issuedAt,
+        );
+      }
     }
     await statementsService.generateScheduled(partnerId, ctx.now);
   }
