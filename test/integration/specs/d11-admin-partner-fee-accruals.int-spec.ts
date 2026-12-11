@@ -16,6 +16,7 @@ import { PartnerCoinService } from '../../../src/modules/partners/partner-coin.s
 import { PartnerFeePoliciesService } from '../../../src/modules/partners/partner-fee-policies.service';
 import { SearchPartnerFeeAccrualsDto } from '../../../src/modules/partners/dto/search-partner-fee-accruals.dto';
 import { PartnerPortalService } from '../../../src/modules/partners/partner-portal.service';
+import { PartnerSettlementStatementsService } from '../../../src/modules/partners/partner-settlement-statements.service';
 import {
   seedDashboardAccrual,
   seedDashboardExchange,
@@ -38,6 +39,7 @@ function createPortalService(ds: DataSource): PartnerPortalService {
     {} as PartnerFeePoliciesService,
     {} as PartnerCoinService,
     ds,
+    {} as PartnerSettlementStatementsService,
   );
 }
 

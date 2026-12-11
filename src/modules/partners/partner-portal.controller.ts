@@ -1,11 +1,23 @@
-import { Controller, Get, Query, Req, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Query,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
 import {
   ApiBearerAuth,
+  ApiOkResponse,
   ApiOperation,
   ApiTags,
 } from '@nestjs/swagger';
 
+import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
+
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { PartnerPortalSettlementStatementDetailDto } from './dto/partner-portal-settlement-response.dto';
 import { SearchPartnerExchangesDto } from './dto/search-partner-exchanges.dto';
 import { SearchPartnerFeeAccrualsDto } from './dto/search-partner-fee-accruals.dto';
 import {
@@ -59,5 +71,30 @@ export class PartnerPortalController {
     @Query() query: SearchPartnerExchangesDto,
   ) {
     return this.partnerPortalService.listExchanges(req.partnerId!, query);
+  }
+
+  @Get('settlement-statements')
+  @ApiOperation({ summary: '정산서 목록 (기간 끝 최신순 · 무효 제외)' })
+  settlementStatements(
+    @Req() req: PartnerPortalRequest,
+    @Query() query: PaginationQueryDto,
+  ) {
+    return this.partnerPortalService.listSettlementStatements(
+      req.partnerId!,
+      query,
+    );
+  }
+
+  @Get('settlement-statements/:statementId')
+  @ApiOperation({ summary: '정산서 상세 (수수료 항목 · 입금 반영)' })
+  @ApiOkResponse({ type: PartnerPortalSettlementStatementDetailDto })
+  settlementStatement(
+    @Req() req: PartnerPortalRequest,
+    @Param('statementId', ParseUUIDPipe) statementId: string,
+  ) {
+    return this.partnerPortalService.getSettlementStatement(
+      req.partnerId!,
+      statementId,
+    );
   }
 }

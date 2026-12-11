@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, Repository } from 'typeorm';
+import { DataSource, EntityManager, Not, Repository } from 'typeorm';
 
 import { buildPaginationMeta } from '../../common/dto/pagination-query.dto';
 import { AuditLogService } from '../admins/audit-log.service';
@@ -127,16 +127,23 @@ export class PartnerSettlementStatementsService {
     private readonly dataSource: DataSource,
   ) {}
 
+  /** excludeVoid: 업체 포털용 — 무효 정산서는 청구가 아니므로 빼고 보여 준다 */
   async list(
     partnerId: string,
     query: SearchPartnerSettlementStatementsDto,
     now = new Date(),
+    options: { excludeVoid?: boolean } = {},
   ): Promise<PartnerSettlementPage<PartnerSettlementStatementResponseDto>> {
     await this.requirePartner(partnerId);
     const page = query.page ?? 1;
     const size = query.size ?? 20;
+    const status =
+      query.status ??
+      (options.excludeVoid
+        ? Not(PartnerSettlementStatementStatus.VOID)
+        : undefined);
     const [rows, totalItems] = await this.statementRepository.findAndCount({
-      where: { partnerId, ...(query.status ? { status: query.status } : {}) },
+      where: { partnerId, ...(status ? { status } : {}) },
       order: { periodEnd: 'DESC', createdAt: 'DESC' },
       skip: (page - 1) * size,
       take: size,

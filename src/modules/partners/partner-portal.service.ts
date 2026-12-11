@@ -4,6 +4,7 @@ import { DataSource, Repository } from 'typeorm';
 
 import {
   buildPaginationMeta,
+  PaginationQueryDto,
   type PaginationMeta,
 } from '../../common/dto/pagination-query.dto';
 import { PartnerExchangeStatus } from './domain/enums/partner-exchange-status.enum';
@@ -20,6 +21,11 @@ import {
   PartnerPortalMeResponseDto,
 } from './dto/partner-portal-response.dto';
 import { PartnerFeePolicyResponseDto } from './dto/partner-fee-policy-response.dto';
+import {
+  PartnerPortalSettlementStatementDetailDto,
+  PartnerPortalSettlementStatementDto,
+  type PartnerPortalSettlementStatementPage,
+} from './dto/partner-portal-settlement-response.dto';
 import { SearchPartnerExchangesDto } from './dto/search-partner-exchanges.dto';
 import { SearchPartnerFeeAccrualsDto } from './dto/search-partner-fee-accruals.dto';
 import { PartnerDomainException } from './exceptions/partner.exceptions';
@@ -30,6 +36,7 @@ import { PartnerFeePolicyEntity } from './infrastructure/entities/partner-fee-po
 import { PartnerEntity } from './infrastructure/entities/partner.entity';
 import { PartnerCoinService } from './partner-coin.service';
 import { PartnerFeePoliciesService } from './partner-fee-policies.service';
+import { PartnerSettlementStatementsService } from './partner-settlement-statements.service';
 import { KST_TIME_ZONE, kstDayRange } from '../../common/utils/kst-range.util';
 
 @Injectable()
@@ -48,6 +55,7 @@ export class PartnerPortalService {
     private readonly partnerFeePoliciesService: PartnerFeePoliciesService,
     private readonly partnerCoinService: PartnerCoinService,
     private readonly dataSource: DataSource,
+    private readonly settlementStatementsService: PartnerSettlementStatementsService,
   ) {}
 
   async getMe(
@@ -311,6 +319,39 @@ export class PartnerPortalService {
     partnerId: string,
   ): Promise<PartnerFeePolicyEntity | null> {
     return this.partnerFeePoliciesService.findApplicableActivePolicy(partnerId);
+  }
+
+  async listSettlementStatements(
+    partnerId: string,
+    query: PaginationQueryDto,
+  ): Promise<PartnerPortalSettlementStatementPage> {
+    const result = await this.settlementStatementsService.list(
+      partnerId,
+      { page: query.page, size: query.size },
+      new Date(),
+      { excludeVoid: true },
+    );
+    return {
+      items: result.items.map((item) =>
+        PartnerPortalSettlementStatementDto.from(item),
+      ),
+      pagination: result.pagination,
+    };
+  }
+
+  /** 다른 업체 정산서·무효 정산서는 없는 것으로 본다 */
+  async getSettlementStatement(
+    partnerId: string,
+    statementId: string,
+  ): Promise<PartnerPortalSettlementStatementDetailDto> {
+    const detail = await this.settlementStatementsService.getDetail(
+      partnerId,
+      statementId,
+    );
+    if (detail.status === PartnerSettlementStatementStatus.VOID) {
+      throw PartnerDomainException.settlementStatementNotFound();
+    }
+    return PartnerPortalSettlementStatementDetailDto.fromDetail(detail);
   }
 
   /** 받을 돈 — 정산서에 아직 안 담긴 수수료와 정산서 미납(VOID 제외). 어드민 「받을 돈」과 같은 기준 */
