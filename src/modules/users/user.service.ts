@@ -43,6 +43,8 @@ import { TradeDisputeStatus } from '../trades/domain/enums/trade-dispute-status.
 import { TradeStatus } from '../trades/domain/enums/trade-status.enum';
 import { PartnerExchangeStatus } from '../partners/domain/enums/partner-exchange-status.enum';
 import { PartnerExchangeEntity } from '../partners/infrastructure/entities/partner-exchange.entity';
+import { OPEN_SUPPORT_STATUSES } from '../support/domain/enums/support-conversation-status.enum';
+import { SupportConversationEntity } from '../support/infrastructure/entities/support-conversation.entity';
 import { TradeDisputeEntity } from '../trades/infrastructure/entities/trade-dispute.entity';
 import { TradeEntity } from '../trades/infrastructure/entities/trade.entity';
 import {
@@ -87,6 +89,7 @@ import { RejectBankAccountChangeDto } from './dto/reject-bank-account-change.dto
 import { RequestBankAccountChangeDto } from './dto/request-bank-account-change.dto';
 import { SearchRegistrationReviewsDto } from './dto/search-registration-reviews.dto';
 import {
+  RegistrationBankRejectionDto,
   UserApprovalDetailDto,
   UserApprovalListItemDto,
 } from './dto/user-approval-response.dto';
@@ -780,9 +783,23 @@ export class UserService {
       }
     }
 
+    const rejections = await this.findRegistrationBankRejections(
+      users
+        .filter(
+          (user) =>
+            user.status === UserStatus.PENDING && !bankByUserId.has(user.id),
+        )
+        .map((user) => user.id),
+    );
+
     return {
       items: users.map((user) =>
-        this.toListItem(user, user.profile, bankByUserId.get(user.id) ?? null),
+        this.toListItem(
+          user,
+          user.profile,
+          bankByUserId.get(user.id) ?? null,
+          rejections.get(user.id) ?? null,
+        ),
       ),
       pagination: buildPaginationMeta(page, size, totalItems),
     };
@@ -816,7 +833,16 @@ export class UserService {
       });
     }
 
-    return this.toDetail(user, user.profile, bankAccount);
+    const bankRejection =
+      user.status === UserStatus.PENDING &&
+      bankAccount?.status === UserBankAccountStatus.REJECTED
+        ? {
+            rejectionReason: bankAccount.rejectionReason,
+            rejectedAt: bankAccount.reviewedAt,
+          }
+        : null;
+
+    return this.toDetail(user, user.profile, bankAccount, bankRejection);
   }
 
   async getMe(userId: string): Promise<{
@@ -1385,7 +1411,46 @@ export class UserService {
         walletStatus: mapWalletStatus(user.status, null),
         pendingBankAccountChange: false,
       };
-    return this.toAdminDetail(user, user.profile, extras);
+    // 심사 중인데 쓸 계좌가 없으면 계좌만 반려된 상태다
+    const registrationBankRejection =
+      user.status === UserStatus.PENDING && extras.bankStatus == null
+        ? ((await this.findRegistrationBankRejections([userId])).get(userId) ??
+          null)
+        : null;
+    return this.toAdminDetail(
+      user,
+      user.profile,
+      extras,
+      registrationBankRejection,
+    );
+  }
+
+  /** 가입 심사 중 반려된 첫 계좌(계좌 변경 신청 제외)의 가장 최근 사유 — 사용자별 */
+  private async findRegistrationBankRejections(
+    userIds: string[],
+  ): Promise<Map<string, RegistrationBankRejectionDto>> {
+    const result = new Map<string, RegistrationBankRejectionDto>();
+    if (userIds.length === 0) {
+      return result;
+    }
+    const rejected = await this.bankAccountRepository
+      .createQueryBuilder('bank')
+      .where('bank.userId IN (:...userIds)', { userIds })
+      .andWhere('bank.status = :status', {
+        status: UserBankAccountStatus.REJECTED,
+      })
+      .andWhere('bank.replacesBankAccountId IS NULL')
+      .orderBy('bank.reviewedAt', 'DESC', 'NULLS LAST')
+      .getMany();
+    for (const bank of rejected) {
+      if (!result.has(bank.userId)) {
+        result.set(bank.userId, {
+          rejectionReason: bank.rejectionReason,
+          rejectedAt: bank.reviewedAt,
+        });
+      }
+    }
+    return result;
   }
 
   async listAdminBankAccountReviews(
@@ -1623,6 +1688,7 @@ export class UserService {
       pendingBankAccountChanges,
       reconQueueCount,
       timedOutTrades,
+      openInquiries,
     ] = await Promise.all([
       this.dataSource.getRepository(TradeEntity).count({
         where: { status: Not(In(closedTrades)) },
@@ -1650,6 +1716,9 @@ export class UserService {
       this.dataSource.getRepository(TradeEntity).count({
         where: { status: TradeStatus.PAYMENT_TIMEOUT },
       }),
+      this.dataSource.getRepository(SupportConversationEntity).count({
+        where: { status: In(OPEN_SUPPORT_STATUSES) },
+      }),
     ]);
 
     return {
@@ -1662,6 +1731,7 @@ export class UserService {
       pendingBankAccountChanges,
       reconQueueCount,
       timedOutTrades,
+      openInquiries,
     };
   }
 
@@ -2291,6 +2361,7 @@ export class UserService {
       walletStatus: AdminWalletStatusView;
       pendingBankAccountChange: boolean;
     },
+    registrationBankRejection: RegistrationBankRejectionDto | null,
   ): AdminUserDetailDto {
     return {
       ...this.toAdminListItem(user, profile, extras),
@@ -2310,6 +2381,7 @@ export class UserService {
       suspendedByUserId: user.suspendedByUserId,
       withdrawnAt: user.withdrawnAt,
       withdrawalReason: user.withdrawalReason,
+      registrationBankRejection,
     };
   }
 
@@ -2317,6 +2389,7 @@ export class UserService {
     user: UserEntity,
     profile: UserProfileEntity,
     bankAccount: UserBankAccountEntity | null,
+    bankRejection: RegistrationBankRejectionDto | null,
   ): UserApprovalListItemDto {
     return {
       id: user.id,
@@ -2336,6 +2409,7 @@ export class UserService {
             status: bankAccount.status,
           }
         : null,
+      bankRejection,
     };
   }
 
@@ -2343,9 +2417,10 @@ export class UserService {
     user: UserEntity,
     profile: UserProfileEntity,
     bankAccount: UserBankAccountEntity | null,
+    bankRejection: RegistrationBankRejectionDto | null,
   ): UserApprovalDetailDto {
     return {
-      ...this.toListItem(user, profile, bankAccount),
+      ...this.toListItem(user, profile, bankAccount, bankRejection),
       residentRegistrationNumber: profile.residentRegistrationNumber,
       residentRegistrationNumberMasked: maskResidentRegistrationNumber(
         profile.residentRegistrationNumber,

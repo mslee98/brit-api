@@ -26,6 +26,15 @@ export class UserApprovalBankAccountDto {
   status!: UserBankAccountStatus;
 }
 
+/** 가입 심사 중 계좌만 반려돼 사용자의 재제출을 기다리는 상태 */
+export class RegistrationBankRejectionDto {
+  @ApiPropertyOptional({ nullable: true, description: '반려 사유' })
+  rejectionReason!: string | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  rejectedAt!: Date | null;
+}
+
 export class UserApprovalListItemDto {
   @ApiProperty()
   id!: string;
@@ -50,6 +59,13 @@ export class UserApprovalListItemDto {
 
   @ApiPropertyOptional({ type: UserApprovalBankAccountDto, nullable: true })
   bankAccount!: UserApprovalBankAccountDto | null;
+
+  @ApiPropertyOptional({
+    type: RegistrationBankRejectionDto,
+    nullable: true,
+    description: '계좌만 반려돼 재제출을 기다리면 반려 정보, 아니면 null',
+  })
+  bankRejection!: RegistrationBankRejectionDto | null;
 }
 
 export class UserApprovalDetailDto extends UserApprovalListItemDto {

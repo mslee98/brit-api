@@ -33,4 +33,7 @@ export class AdminOpsSummaryDto {
     description: 'PAYMENT_TIMEOUT 상태 거래 수',
   })
   timedOutTrades!: number;
+
+  @ApiProperty({ description: '종료되지 않은 고객센터 상담 수' })
+  openInquiries!: number;
 }

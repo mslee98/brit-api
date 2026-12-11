@@ -5,6 +5,7 @@ import { MobileCarrier } from '../domain/enums/mobile-carrier.enum';
 import { UserBankAccountStatus } from '../domain/enums/user-bank-account-status.enum';
 import { UserStatus } from '../domain/enums/user-status.enum';
 import { AdminWalletStatusView } from './admin-user-ops-snapshot.dto';
+import { RegistrationBankRejectionDto } from './user-approval-response.dto';
 
 export class AdminUserListItemDto {
   @ApiProperty()
@@ -91,4 +92,12 @@ export class AdminUserDetailDto extends AdminUserListItemDto {
 
   @ApiPropertyOptional({ nullable: true })
   withdrawalReason!: string | null;
+
+  @ApiPropertyOptional({
+    type: RegistrationBankRejectionDto,
+    nullable: true,
+    description:
+      '가입 심사 중 계좌만 반려돼 재제출을 기다리면 반려 정보, 아니면 null',
+  })
+  registrationBankRejection!: RegistrationBankRejectionDto | null;
 }
