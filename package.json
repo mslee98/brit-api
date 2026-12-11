@@ -24,7 +24,8 @@
     "migration:run": "npm run typeorm -- migration:run",
     "migration:revert": "npm run typeorm -- migration:revert",
     "seed:sys-admin": "ts-node -P tsconfig.typeorm.json src/database/seeds/seed-sys-admin.ts",
-    "seed:test-matching": "ts-node -P tsconfig.typeorm.json src/database/seeds/seed-test-matching-users.ts"
+    "seed:test-matching": "ts-node -P tsconfig.typeorm.json src/database/seeds/seed-test-matching-users.ts",
+    "seed:sample": "ts-node -P tsconfig.typeorm.json src/database/seeds/seed-sample-data.ts"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.1",
