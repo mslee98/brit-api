@@ -1100,7 +1100,7 @@ export class UserService {
           actorUserId: adminUserId,
           referenceType: NotificationReferenceType.USER_APPROVAL_REVIEW,
           referenceId: approvalReview.id,
-          deepLink: '/auth/login',
+          deepLink: '/home',
           recipientUserId: userId,
         },
       );

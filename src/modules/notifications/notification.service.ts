@@ -639,62 +639,6 @@ export class NotificationService {
     });
   }
 
-  /**
-   * 승인 결과 → 신청자 수신 행 생성.
-   * 신청자는 승인 전 로그인 불가이므로 인앱 API 대상이 아님(후속 채널용).
-   */
-  async createRegistrationApprovedInTransaction(
-    manager: EntityManager,
-    params: {
-      adminUserId: string;
-      applicantUserId: string;
-      approvalReviewId: string;
-    },
-  ): Promise<NotificationEventEntity> {
-    const policy = getNotificationPolicy(
-      NotificationEventType.USER_REGISTRATION_APPROVED,
-    );
-    return this.createEventWithRecipientsInTransaction(manager, {
-      eventType: policy.eventType,
-      priority: policy.priority,
-      title: policy.title,
-      message: policy.body,
-      actorUserId: params.adminUserId,
-      referenceType: NotificationReferenceType.USER_APPROVAL_REVIEW,
-      referenceId: params.approvalReviewId,
-      actionPath: '/home',
-      recipientUserIds: [params.applicantUserId],
-    });
-  }
-
-  /**
-   * 반려 결과 → 신청자 수신 행 생성.
-   * REJECTED는 로그인 불가이므로 인앱 API 대상이 아님(후속 채널용).
-   */
-  async createRegistrationRejectedInTransaction(
-    manager: EntityManager,
-    params: {
-      adminUserId: string;
-      applicantUserId: string;
-      approvalReviewId: string;
-    },
-  ): Promise<NotificationEventEntity> {
-    const policy = getNotificationPolicy(
-      NotificationEventType.USER_REGISTRATION_REJECTED,
-    );
-    return this.createEventWithRecipientsInTransaction(manager, {
-      eventType: policy.eventType,
-      priority: policy.priority,
-      title: policy.title,
-      message: policy.body,
-      actorUserId: params.adminUserId,
-      referenceType: NotificationReferenceType.USER_APPROVAL_REVIEW,
-      referenceId: params.approvalReviewId,
-      actionPath: '/signup/review-result',
-      recipientUserIds: [params.applicantUserId],
-    });
-  }
-
   async listForRecipient(
     recipientUserId: string,
     page: number,

@@ -6,13 +6,12 @@ export enum NotificationEventType {
   /** 신규 가입 제출 → 관리자 승인 필요 */
   USER_REGISTRATION_REQUESTED = 'USER_REGISTRATION_REQUESTED',
   /**
-   * 가입 승인 완료 → 신청자 수신.
-   * PENDING 사용자는 로그인 불가이므로 인앱 조회는 후속(SMS 등) 채널용.
+   * 가입 승인 완료 → 신청자 수신(인앱·Push). PENDING도 로그인하므로 알림함에서 본다.
+   * 링크는 `/home`이다(이미 로그인한 사용자를 로그인 화면으로 보내지 않는다).
    */
   USER_REGISTRATION_APPROVED = 'USER_REGISTRATION_APPROVED',
   /**
-   * 가입 반려 → 신청자 수신.
-   * REJECTED 사용자는 로그인 불가이므로 인앱 조회는 후속 채널용.
+   * 가입 반려 → 신청자 수신(인앱·Push). REJECTED도 로그인하므로 알림함에서 본다.
    */
   USER_REGISTRATION_REJECTED = 'USER_REGISTRATION_REJECTED',
   /** 구매자 Apply → 판매자 */
