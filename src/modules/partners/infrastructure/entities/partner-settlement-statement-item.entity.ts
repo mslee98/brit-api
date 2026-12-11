@@ -1,10 +1,17 @@
 import {
+  Check,
   Column,
   CreateDateColumn,
   Entity,
   Index,
+  JoinColumn,
+  ManyToOne,
   PrimaryGeneratedColumn,
 } from 'typeorm';
+
+import { PartnerFeeAccrualEntity } from './partner-fee-accrual.entity';
+import { PartnerSettlementStatementEntity } from './partner-settlement-statement.entity';
+import { PartnerEntity } from './partner.entity';
 
 /**
  * partner_settlement_statement_items — 수수료 1건의 정산 귀속 이력 (삭제하지 않음).
@@ -16,6 +23,7 @@ import {
   where: '"released_at" IS NULL',
 })
 @Index('ix_partner_settlement_items_statement', ['statementId'])
+@Check('ck_partner_settlement_items_fee', `"fee_amount" >= 0`)
 export class PartnerSettlementStatementItemEntity {
   @PrimaryGeneratedColumn('uuid', { name: 'id' })
   id!: string;
@@ -54,4 +62,32 @@ export class PartnerSettlementStatementItemEntity {
 
   @CreateDateColumn({ type: 'timestamptz', name: 'created_at' })
   createdAt!: Date;
+
+  // 외래키 — 마이그레이션과 같은 이름으로 선언해 synchronize가 지우지 않게 한다 (조회에는 쓰지 않는다)
+  @ManyToOne(() => PartnerSettlementStatementEntity, {
+    onDelete: 'RESTRICT',
+    nullable: false,
+  })
+  @JoinColumn({
+    name: 'statement_id',
+    foreignKeyConstraintName: 'FK_partner_settlement_items_statement',
+  })
+  statement!: PartnerSettlementStatementEntity;
+
+  @ManyToOne(() => PartnerFeeAccrualEntity, {
+    onDelete: 'RESTRICT',
+    nullable: false,
+  })
+  @JoinColumn({
+    name: 'accrual_id',
+    foreignKeyConstraintName: 'FK_partner_settlement_items_accrual',
+  })
+  accrual!: PartnerFeeAccrualEntity;
+
+  @ManyToOne(() => PartnerEntity, { onDelete: 'RESTRICT', nullable: false })
+  @JoinColumn({
+    name: 'partner_id',
+    foreignKeyConstraintName: 'FK_partner_settlement_items_partner',
+  })
+  partner!: PartnerEntity;
 }

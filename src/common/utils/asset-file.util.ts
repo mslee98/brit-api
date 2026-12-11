@@ -71,3 +71,15 @@ export async function removeStorageFile(
     }
   }
 }
+
+/**
+ * 내려받는 파일의 `Content-Disposition: inline` 값.
+ * RFC 5987 `filename*`는 `'()*`도 퍼센트 인코딩해야 하는데 `encodeURIComponent`는 남겨서 따로 바꾼다.
+ */
+export function inlineContentDisposition(filename: string): string {
+  const encoded = encodeURIComponent(filename).replace(
+    /['()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `inline; filename*=UTF-8''${encoded}`;
+}

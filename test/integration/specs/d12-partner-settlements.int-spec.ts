@@ -825,7 +825,7 @@ describe('D12 업체 정산 (실제 SQL)', () => {
     expect(count).toBe(1);
   });
 
-  it('은행 거래번호는 업체가 달라도 한 번만 · 취소하면 다시 등록할 수 있다', async () => {
+  it('은행 거래번호는 업체·공백·대소문자가 달라도 한 번만 · 취소하면 다시 등록할 수 있다', async () => {
     const { ds, shop, actor } = await seedShop();
     const other = await seedRedeemFixture(ds);
     const { deposits } = createSettlementServices(ds);
@@ -837,12 +837,12 @@ describe('D12 업체 정산 (실제 SQL)', () => {
       'key-bank-1',
       NOW,
     );
-    // 같은 법인 계좌 거래를 다른 업체 입금으로 또 등록할 수 없다
+    // 같은 법인 계좌 거래를 다른 업체 입금으로 또 등록할 수 없다 — 공백·대소문자만 달라도 같은 거래
     await expect(
       deposits.record(
         actor,
         other.partner.id,
-        bankDeposit('1000', { bankTransactionId: 'BANK-TX-1' }),
+        bankDeposit('1000', { bankTransactionId: ' bank-tx-1 ' }),
         'key-bank-2',
         NOW,
       ),
@@ -856,11 +856,12 @@ describe('D12 업체 정산 (실제 SQL)', () => {
     const moved = await deposits.record(
       actor,
       other.partner.id,
-      bankDeposit('1000', { bankTransactionId: 'BANK-TX-1' }),
+      bankDeposit('1000', { bankTransactionId: 'bank-TX-1' }),
       'key-bank-3',
       NOW,
     );
     expect(moved.partnerId).toBe(other.partner.id);
+    expect(moved.bankTransactionId).toBe('BANK-TX-1');
   });
 
   it('반환은 건별로 남고 합계 캐시와 맞는다 · 옛 반환 이력은 이관 SQL로 옮긴다', async () => {
@@ -958,6 +959,7 @@ describe('D12 업체 정산 (실제 SQL)', () => {
         shop.partner.id,
         deposit.id,
         file.id,
+        actor,
       );
       const chunks: Buffer[] = [];
       for await (const chunk of opened.stream as Readable) {
@@ -971,8 +973,19 @@ describe('D12 업체 정산 (실제 SQL)', () => {
       // 다른 업체 경로로는 열 수 없다
       const other = await seedRedeemFixture(ds);
       await expect(
-        deposits.openFile(other.partner.id, deposit.id, file.id),
+        deposits.openFile(other.partner.id, deposit.id, file.id, actor),
       ).rejects.toMatchObject(codeOf('PARTNER_SETTLEMENT_EVIDENCE_NOT_FOUND'));
+      // 연 경우만 열람 감사 로그가 남는다
+      const views: Array<{ target_id: string; after_data: unknown }> =
+        await ds.query(
+          `SELECT target_id, after_data FROM audit_logs WHERE action_type = 'VIEW_PARTNER_SETTLEMENT_EVIDENCE'`,
+        );
+      expect(views).toEqual([
+        {
+          target_id: deposit.id,
+          after_data: { partnerId: shop.partner.id, fileId: file.id },
+        },
+      ]);
 
       const depositDir = join(assetRoot, 'private', 'settlements', deposit.id);
       // 저장 도중 실패 → 먼저 쓴 파일도 지운다

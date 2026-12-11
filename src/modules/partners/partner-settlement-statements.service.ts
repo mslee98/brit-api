@@ -305,6 +305,12 @@ export class PartnerSettlementStatementsService {
       return [];
     }
 
+    // 정산할 수수료가 없으면 잠금 트랜잭션을 열지 않고 끝낸다
+    const oldestBillableAt = await this.oldestBillableAccruedAt(partnerId);
+    if (!oldestBillableAt) {
+      return [];
+    }
+
     const system: Actor = { userId: null, ipAddress: null };
     const created: PartnerSettlementStatementEntity[] = [];
     const last = await this.statementRepository
@@ -322,22 +328,21 @@ export class PartnerSettlementStatementsService {
     } else {
       const anchor = await this.settlementStartedAt(partnerId);
       floor = latestClosedPeriod(policy, anchor)?.end ?? anchor;
-      const initial = await this.generate(
-        partnerId,
-        { type: PartnerSettlementGenerationType.INITIAL, periodEnd: floor },
-        system,
-        now,
-      );
-      if (initial) {
-        created.push(initial);
+      // 첫 정산서는 경계 이전 수수료가 있을 때만 만든다 — 없으면 매번 빈 시도를 하지 않는다
+      if (oldestBillableAt.getTime() < floor.getTime()) {
+        const initial = await this.generate(
+          partnerId,
+          { type: PartnerSettlementGenerationType.INITIAL, periodEnd: floor },
+          system,
+          now,
+        );
+        if (initial) {
+          created.push(initial);
+        }
       }
     }
 
     // 수수료가 없는 빈 기간은 건너뛴다 — 가장 오래된 미귀속 수수료 직전 경계부터 본다
-    const oldestBillableAt = await this.oldestBillableAccruedAt(partnerId);
-    if (!oldestBillableAt) {
-      return created;
-    }
     const emptyUntil = latestClosedPeriod(policy, oldestBillableAt)?.end;
     if (emptyUntil && emptyUntil.getTime() > floor.getTime()) {
       floor = emptyUntil;
@@ -720,15 +725,13 @@ export class PartnerSettlementStatementsService {
           PartnerSettlementStatementItemEntity,
         );
         await itemRepository.insert(
-          items.map((item) =>
-            itemRepository.create({
-              statementId: statement.id,
-              partnerId,
-              ...item,
-              releasedAt: null,
-              releaseReason: null,
-            }),
-          ),
+          items.map((item) => ({
+            statementId: statement.id,
+            partnerId,
+            ...item,
+            releasedAt: null,
+            releaseReason: null,
+          })),
         );
         if (isSettledOnCreate) {
           await this.markAccruals(

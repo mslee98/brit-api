@@ -176,6 +176,11 @@ export function normalizeTxHash(txHash: string): string {
   return txHash.trim().toLowerCase().replace(/^0x/, '');
 }
 
+/** 은행 거래번호 — 공백을 모두 지우고 대문자로 (표기만 다른 같은 거래를 한 번만 받는다) */
+export function normalizeBankTransactionId(bankTransactionId: string): string {
+  return bankTransactionId.replace(/\s+/g, '').toUpperCase();
+}
+
 /** 입금 등록 멱등성 비교 값 — 서버가 정규화한 필드만 넣는다 (증빙 파일은 별도 API) */
 export type SettlementDepositRequestFields = {
   partnerId: string;

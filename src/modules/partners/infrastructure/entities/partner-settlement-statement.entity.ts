@@ -1,8 +1,11 @@
 import {
+  Check,
   Column,
   CreateDateColumn,
   Entity,
   Index,
+  JoinColumn,
+  ManyToOne,
   PrimaryGeneratedColumn,
   UpdateDateColumn,
 } from 'typeorm';
@@ -10,6 +13,9 @@ import {
 import { PartnerSettlementGenerationType } from '../../domain/enums/partner-settlement-generation-type.enum';
 import { PartnerSettlementStatementStatus } from '../../domain/enums/partner-settlement-statement-status.enum';
 import { PartnerSettlementVoidReason } from '../../domain/enums/partner-settlement-void-reason.enum';
+import { PartnerEntity } from './partner.entity';
+import { PartnerSettlementPolicyEntity } from './partner-settlement-policy.entity';
+import { UserEntity } from '../../../users/infrastructure/entities/user.entity';
 
 /**
  * partner_settlement_statements — 기간 집계 정산서 (AD-7 B).
@@ -21,9 +27,37 @@ import { PartnerSettlementVoidReason } from '../../domain/enums/partner-settleme
   ['partnerId', 'periodStart', 'periodEnd'],
   { unique: true, where: `"status" <> 'VOID'` },
 )
+@Index('ix_partner_settlement_statements_partner_period', [
+  'partnerId',
+  'periodEnd',
+])
 @Index('ux_partner_settlement_statements_number', ['statementNumber'], {
   unique: true,
 })
+@Check(
+  'ck_partner_settlement_statements_status',
+  `"status" IN ('ISSUED', 'PARTIALLY_PAID', 'PAID', 'VOID')`,
+)
+@Check(
+  'ck_partner_settlement_statements_generation',
+  `"generation_type" IN ('SCHEDULED', 'MANUAL', 'INITIAL')`,
+)
+@Check(
+  'ck_partner_settlement_statements_void_reason',
+  `"void_reason_code" IS NULL OR "void_reason_code" IN ('DUPLICATE', 'WRONG_PERIOD', 'WRONG_AMOUNT', 'OTHER')`,
+)
+@Check(
+  'ck_partner_settlement_statements_period',
+  `"period_end" > "period_start"`,
+)
+@Check(
+  'ck_partner_settlement_statements_amounts',
+  `"current_count" >= 0 AND "carried_count" >= 0 AND "current_amount" >= 0 AND "carried_amount" >= 0 AND "total_amount" = "current_amount" + "carried_amount"`,
+)
+@Check(
+  'ck_partner_settlement_statements_paid',
+  `"paid_amount" >= 0 AND "paid_amount" <= "total_amount"`,
+)
 export class PartnerSettlementStatementEntity {
   @PrimaryGeneratedColumn('uuid', { name: 'id' })
   id!: string;
@@ -110,4 +144,36 @@ export class PartnerSettlementStatementEntity {
 
   @UpdateDateColumn({ type: 'timestamptz', name: 'updated_at' })
   updatedAt!: Date;
+
+  // 외래키 — 마이그레이션과 같은 이름으로 선언해 synchronize가 지우지 않게 한다 (조회에는 쓰지 않는다)
+  @ManyToOne(() => PartnerEntity, { onDelete: 'RESTRICT', nullable: false })
+  @JoinColumn({
+    name: 'partner_id',
+    foreignKeyConstraintName: 'FK_partner_settlement_statements_partner',
+  })
+  partner!: PartnerEntity;
+
+  @ManyToOne(() => PartnerSettlementPolicyEntity, {
+    onDelete: 'RESTRICT',
+    nullable: false,
+  })
+  @JoinColumn({
+    name: 'settlement_policy_id',
+    foreignKeyConstraintName: 'FK_partner_settlement_statements_policy',
+  })
+  settlementPolicy!: PartnerSettlementPolicyEntity;
+
+  @ManyToOne(() => UserEntity, { onDelete: 'RESTRICT', nullable: true })
+  @JoinColumn({
+    name: 'voided_by_user_id',
+    foreignKeyConstraintName: 'FK_partner_settlement_statements_voided_by',
+  })
+  voidedByUser!: UserEntity | null;
+
+  @ManyToOne(() => UserEntity, { onDelete: 'RESTRICT', nullable: true })
+  @JoinColumn({
+    name: 'created_by_user_id',
+    foreignKeyConstraintName: 'FK_partner_settlement_statements_created_by',
+  })
+  createdByUser!: UserEntity | null;
 }

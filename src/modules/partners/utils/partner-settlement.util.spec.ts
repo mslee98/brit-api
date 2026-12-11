@@ -6,6 +6,7 @@ import {
   findSettlementEvents,
   retryOnSettlementNumberCollision,
   hashSettlementDepositRequest,
+  normalizeBankTransactionId,
   normalizeTxHash,
   usdtToKrw,
 } from './partner-settlement.util';
@@ -127,5 +128,12 @@ describe('findSettlementEvents', () => {
       ]),
     ).resolves.toEqual([]);
     expect(getRepository).not.toHaveBeenCalled();
+  });
+});
+
+describe('normalizeBankTransactionId', () => {
+  it('공백을 지우고 대문자로 맞춘다', () => {
+    expect(normalizeBankTransactionId(' bank tx-01 ')).toBe('BANKTX-01');
+    expect(normalizeBankTransactionId('BANKTX-01')).toBe('BANKTX-01');
   });
 });

@@ -55,6 +55,7 @@ import {
   buildSettlementNumber,
   findSettlementEvents,
   hashSettlementDepositRequest,
+  normalizeBankTransactionId,
   normalizeTxHash,
   recordSettlementEvent,
   retryOnSettlementNumberCollision,
@@ -685,6 +686,7 @@ export class PartnerSettlementDepositsService {
     partnerId: string,
     depositId: string,
     fileId: string,
+    actor: Actor,
   ): Promise<{
     stream: ReadStream;
     sizeBytes: number;
@@ -710,6 +712,17 @@ export class PartnerSettlementDepositsService {
     if (!opened) {
       throw PartnerDomainException.settlementEvidenceNotFound();
     }
+    // 은행 내역이 담길 수 있는 비공개 파일이라 누가 열었는지 남긴다
+    await this.auditLogService.write({
+      actorUserId: actor.userId,
+      actionType: AuditActionType.VIEW_PARTNER_SETTLEMENT_EVIDENCE,
+      targetType: AuditTargetType.PARTNER_SETTLEMENT_DEPOSIT,
+      targetId: depositId,
+      beforeData: null,
+      afterData: { partnerId, fileId },
+      reason: null,
+      ipAddress: actor.ipAddress,
+    });
     return {
       ...opened,
       mimeType: file.mimeType,
@@ -916,7 +929,9 @@ export class PartnerSettlementDepositsService {
         toAddress: null,
         exchangeRate: null,
         depositorName: dto.depositorName.trim(),
-        bankTransactionId: dto.bankTransactionId?.trim() || null,
+        bankTransactionId: dto.bankTransactionId
+          ? normalizeBankTransactionId(dto.bankTransactionId) || null
+          : null,
       };
     }
 

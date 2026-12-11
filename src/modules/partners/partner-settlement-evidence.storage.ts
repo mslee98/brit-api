@@ -92,7 +92,7 @@ export class PartnerSettlementEvidenceStorage {
     }
   }
 
-  /** 다운로드용 스트림. 자산 루트 밖을 가리키거나 파일이 없으면 null */
+  /** 다운로드용 스트림. 자산 루트 밖을 가리키거나 파일이 없으면 null, 그 밖의 파일 오류는 던진다 */
   async open(
     storageKey: string,
   ): Promise<{ stream: ReadStream; sizeBytes: number } | null> {
@@ -106,8 +106,13 @@ export class PartnerSettlementEvidenceStorage {
         return null;
       }
       return { stream: createReadStream(target), sizeBytes: info.size };
-    } catch {
-      return null;
+    } catch (error) {
+      // 없는 파일만 404로 돌리고, 권한·디스크 오류는 그대로 올려 500으로 드러낸다
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return null;
+      }
+      throw error;
     }
   }
 }

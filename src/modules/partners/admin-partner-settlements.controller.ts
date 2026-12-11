@@ -35,6 +35,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import type { AuthenticatedUser } from '../../common/types/authenticated-user';
+import { inlineContentDisposition } from '../../common/utils/asset-file.util';
 import { resolveClientIp } from '../../common/utils/client-ip.util';
 import { ActiveAdminGuard } from '../admins/guards/active-admin.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -278,25 +279,30 @@ export class AdminPartnerSettlementsController {
 
   @Get('settlement-deposits/:depositId/files/:fileId')
   @Header('Cache-Control', 'private, no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({
-    summary: '입금 증빙 내려받기 (비공개 — 관리자 인증 필요)',
+    summary:
+      '입금 증빙 내려받기 (비공개 — 관리자 인증 필요 · 열람은 감사 로그에 남음)',
   })
   @ApiProduces('image/jpeg', 'image/png', 'image/webp', 'application/pdf')
   @ApiOkResponse({ schema: { type: 'string', format: 'binary' } })
   async downloadFile(
+    @CurrentUser() admin: AuthenticatedUser,
     @Param('partnerId', ParseUUIDPipe) partnerId: string,
     @Param('depositId', ParseUUIDPipe) depositId: string,
     @Param('fileId', ParseUUIDPipe) fileId: string,
+    @Req() req: Request,
   ): Promise<StreamableFile> {
     const file = await this.depositsService.openFile(
       partnerId,
       depositId,
       fileId,
+      { userId: admin.userId, ipAddress: resolveClientIp(req) },
     );
     return new StreamableFile(file.stream, {
       type: file.mimeType,
       length: file.sizeBytes,
-      disposition: `inline; filename*=UTF-8''${encodeURIComponent(file.originalName)}`,
+      disposition: inlineContentDisposition(file.originalName),
     });
   }
 

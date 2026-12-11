@@ -3,6 +3,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 
 import {
+  inlineContentDisposition,
   removeStorageFile,
   resolveStoragePath,
   writeStorageFile,
@@ -42,6 +43,12 @@ describe('asset-file.util', () => {
     expect(resolveStoragePath(root, '')).toBeNull();
     expect(resolveStoragePath(root, 'private/a/../../b.pdf')).toBe(
       join(root, 'b.pdf'),
+    );
+  });
+
+  it('inlineContentDisposition은 한글과 RFC 5987 예약 문자까지 인코딩한다', () => {
+    expect(inlineContentDisposition("입금 내역(1)'*.pdf")).toBe(
+      "inline; filename*=UTF-8''%EC%9E%85%EA%B8%88%20%EB%82%B4%EC%97%AD%281%29%27%2A.pdf",
     );
   });
 });
