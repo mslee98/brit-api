@@ -47,13 +47,13 @@ async function seedSysAdmin(): Promise<void> {
   await dataSource.initialize();
 
   try {
-    const existing = await dataSource.query(
+    const existing: Array<{ id: string }> = await dataSource.query(
       `SELECT id FROM users WHERE login_id = $1 LIMIT 1`,
       [LOGIN_ID],
     );
     if (existing.length > 0) {
-      const userId = existing[0].id as string;
-      const profile = await dataSource.query(
+      const userId = existing[0].id;
+      const profile: Array<{ user_id: string }> = await dataSource.query(
         `SELECT user_id FROM admin_profiles WHERE user_id = $1 LIMIT 1`,
         [userId],
       );
@@ -72,7 +72,9 @@ async function seedSysAdmin(): Promise<void> {
           `,
           [userId],
         );
-        console.log(`[seed:sys-admin] backfilled admin_profiles for ${LOGIN_ID}`);
+        console.log(
+          `[seed:sys-admin] backfilled admin_profiles for ${LOGIN_ID}`,
+        );
       } else {
         console.log(`[seed:sys-admin] already exists: ${LOGIN_ID} (${userId})`);
       }
