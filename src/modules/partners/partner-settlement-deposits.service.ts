@@ -56,6 +56,7 @@ import {
 import { PartnerSettlementStatementsService } from './partner-settlement-statements.service';
 import {
   buildSettlementNumber,
+  normalizeTxHash,
   recordSettlementEvent,
   usdtToKrw,
 } from './utils/partner-settlement.util';
@@ -886,7 +887,7 @@ export class PartnerSettlementDepositsService {
     return {
       krwAmount,
       network: dto.network,
-      txHash: dto.txHash.toLowerCase(),
+      txHash: normalizeTxHash(dto.txHash),
       eventIndex: dto.eventIndex ?? 0,
       assetAmount: dto.assetAmount,
       fromAddress: dto.fromAddress.trim(),

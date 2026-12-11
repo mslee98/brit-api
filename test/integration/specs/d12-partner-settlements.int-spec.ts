@@ -12,6 +12,7 @@ import { PartnerSettlementDepositStatus } from '../../../src/modules/partners/do
 import { PartnerSettlementPolicySource } from '../../../src/modules/partners/domain/enums/partner-settlement-policy-source.enum';
 import { PartnerSettlementStatementStatus } from '../../../src/modules/partners/domain/enums/partner-settlement-statement-status.enum';
 import { PartnerSettlementVoidReason } from '../../../src/modules/partners/domain/enums/partner-settlement-void-reason.enum';
+import { PartnerSettlementStatementResponseDto } from '../../../src/modules/partners/dto/partner-settlement-response.dto';
 import { PartnerSettlementPolicyEntity } from '../../../src/modules/partners/infrastructure/entities/partner-settlement-policy.entity';
 import { PartnerSettlementStatementEntity } from '../../../src/modules/partners/infrastructure/entities/partner-settlement-statement.entity';
 import { seedDashboardPolicy } from '../setup/dashboard-fixtures';
@@ -456,9 +457,21 @@ describe('D12 업체 정산 (실제 SQL)', () => {
       }),
     ).rejects.toMatchObject(codeOf('PARTNER_SETTLEMENT_STATEMENT_VOIDED'));
 
-    // 같은 기간을 다시 만들 수 있고, A·B·C가 다시 들어간다
-    const again = (await statements.generateScheduled(shop.partner.id, NOW))!;
-    expect(again).toMatchObject({ totalAmount: '6000', carriedCount: 1 });
+    // 스케줄러는 무효로 만든 기간을 다시 만들지 않는다
+    expect(await statements.generateScheduled(shop.partner.id, NOW)).toBeNull();
+    // 관리자는 같은 기간을 수동으로 다시 묶을 수 있고, A·B·C가 다시 들어간다
+    const again = await statements.createManual(
+      actor.userId,
+      shop.partner.id,
+      new Date(PERIOD_END),
+      null,
+      NOW,
+    );
+    expect(again).toMatchObject({
+      periodEnd: PERIOD_END,
+      totalAmount: '6000',
+      currentCount: 3,
+    });
     // 다음 수동 정산서에는 D만 (A·B·C 중복 없음)
     const next = await statements.createManual(
       actor.userId,
@@ -478,6 +491,35 @@ describe('D12 업체 정산 (실제 SQL)', () => {
     await expect(
       statements.createManual(actor.userId, shop.partner.id, NOW, null, NOW),
     ).rejects.toMatchObject(codeOf('PARTNER_SETTLEMENT_PERIOD_INVALID'));
+  });
+
+  it('0원 수수료만 묶인 정산서는 입금 없이 바로 정산 완료', async () => {
+    const ds = await resetIntegrationDb();
+    const shop = await seedRedeemFixture(ds);
+    const policy = await seedFeePolicy(ds, shop);
+    const zero = await seedAccrualAt(
+      ds,
+      shop,
+      policy,
+      '2026-12-10T03:00:00.000Z',
+      '0',
+    );
+    const { statements } = createSettlementServices(ds);
+
+    const statement = (await statements.generateScheduled(
+      shop.partner.id,
+      NOW,
+    ))!;
+    expect(
+      PartnerSettlementStatementResponseDto.from(statement, NOW),
+    ).toMatchObject({
+      totalAmount: '0',
+      outstandingAmount: '0',
+      status: PartnerSettlementStatementStatus.PAID,
+      isOverdue: false,
+    });
+    expect(statement.paidAt).toEqual(NOW);
+    expect(await accrualStatuses(ds, [zero.id])).toEqual(['SETTLED']);
   });
 
   it('무효로 풀린 수수료는 다음 기간 정산서에 이월로 들어간다', async () => {
@@ -530,6 +572,19 @@ describe('D12 업체 정산 (실제 SQL)', () => {
       NOW,
     );
     expect(replay.id).toBe(first.id);
+
+    // 0x를 붙여도 같은 송금 (EVM 표기)
+    await expect(
+      deposits.record(
+        actor,
+        shop.partner.id,
+        usdtDeposit({ txHash: `0x${'a'.repeat(64)}` }),
+        'key-0x',
+        NOW,
+      ),
+    ).rejects.toMatchObject(
+      codeOf('PARTNER_SETTLEMENT_DEPOSIT_DUPLICATE_TRANSFER'),
+    );
 
     // 대문자 TXID도 같은 송금
     await expect(

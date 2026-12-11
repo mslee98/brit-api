@@ -90,13 +90,13 @@ Admin 준비: `POST .../assets`, `POST .../user-links`, 해제 `POST .../user-li
 - 기존 정산서의 미납 잔액은 이월하지 않는다. 그 정산서에 남는다.
 - 기간: 스케줄은 `max(정책 기간 시작, 마지막 유효 정산서 periodEnd)`, 수동은 마지막 유효 정산서 `periodEnd`(없으면 가장 이른 대상 `accruedAt`).
 - 중복 방지: 업체 advisory lock + 수수료 행 `FOR UPDATE` + partial unique `(partner_id, period_start, period_end) WHERE status<>'VOID'`, `(accrual_id) WHERE released_at IS NULL`.
-- 상태: `ISSUED` → `PARTIALLY_PAID` → `PAID`(유효 배분 합 = 합계). 배분이 바뀔 때마다 다시 계산한다. `PAID`가 되면 항목 수수료를 `SETTLED`(`settled_at`), `PAID`에서 풀리면 `ACCRUED`로 되돌린다. 응답의 `outstandingAmount = total − paid`, `isOverdue = dueAt < now && status ∉ {PAID, VOID}`.
-- 무효(`VOID`, **SYS_ADMIN**): `reasonCode`(`DUPLICATE` · `WRONG_PERIOD` · `WRONG_AMOUNT` · `OTHER`) + 사유. 유효 배분이 있으면 `PARTNER_SETTLEMENT_STATEMENT_HAS_ALLOCATIONS` — 배분을 먼저 취소한다. 행은 지우지 않고, 항목은 `released_at`으로 풀려 다음 정산서에 이월된다.
+- 상태: `ISSUED` → `PARTIALLY_PAID` → `PAID`(유효 배분 합 = 합계). 배분이 바뀔 때마다 다시 계산한다. `PAID`가 되면 항목 수수료를 `SETTLED`(`settled_at`), `PAID`에서 풀리면 `ACCRUED`로 되돌린다. 합계가 0원(0% 프로모션·원 미만 버림 수수료만)이면 입금 없이 처음부터 `PAID`로 만든다. 응답의 `outstandingAmount = total − paid`, `isOverdue = dueAt < now && status ∉ {PAID, VOID}`.
+- 무효(`VOID`, **SYS_ADMIN**): `reasonCode`(`DUPLICATE` · `WRONG_PERIOD` · `WRONG_AMOUNT` · `OTHER`) + 사유. 유효 배분이 있으면 `PARTNER_SETTLEMENT_STATEMENT_HAS_ALLOCATIONS` — 배분을 먼저 취소한다. 행은 지우지 않고, 항목은 `released_at`으로 풀려 다음 기간 정산서에 이월된다. 스케줄러는 무효 정산서가 있는 기간(같은 `periodEnd`)을 다시 만들지 않는다 — 같은 기간으로 다시 묶으려면 관리자가 그 `periodEnd`로 수동 생성한다.
 
 **입금** `partner_settlement_deposits` (+ `_files`, `_allocations`)
 
 - BRIT 법인 계좌·지갑으로 들어온 실제 입금을 관리자가 확인한 뒤 등록한다. 정산서와 별도 엔티티이고, 배분(allocation)으로 연결한다. `Idempotency-Key` 헤더 필수(같은 키 재요청은 같은 입금을 돌려준다).
-- `USDT`: `network`(`TRON_TRC20` · `ETHEREUM_ERC20` · `BSC_BEP20` · `POLYGON`), `txHash`, `eventIndex`(기본 0), `assetAmount`(소수 6자리), `fromAddress`, `toAddress`, `exchangeRate`, `depositedAt`. `krwAmount = FLOOR(assetAmount × exchangeRate)`를 서버가 계산한다(보낸 값이 다르면 거부). 세 값을 따로 보존한다. 같은 `(network, lower(txHash), eventIndex)`는 취소되지 않은 입금에 한 번만 — `PARTNER_SETTLEMENT_DEPOSIT_DUPLICATE_TRANSFER`.
+- `USDT`: `network`(`TRON_TRC20` · `ETHEREUM_ERC20` · `BSC_BEP20` · `POLYGON`), `txHash`, `eventIndex`(기본 0), `assetAmount`(소수 6자리), `fromAddress`, `toAddress`, `exchangeRate`, `depositedAt`. `krwAmount = FLOOR(assetAmount × exchangeRate)`를 서버가 계산한다(보낸 값이 다르면 거부). 세 값을 따로 보존한다. `txHash`는 소문자·`0x` 없는 형태로 저장한다(EVM 표기 `0x…`와 같은 거래). 같은 `(network, lower(txHash), eventIndex)`는 취소되지 않은 입금에 한 번만 — `PARTNER_SETTLEMENT_DEPOSIT_DUPLICATE_TRANSFER`.
 - `BANK_TRANSFER`: `depositorName`, `krwAmount`, `depositedAt`, 선택 `bankTransactionId`(업체별 중복 금지).
 - MVP는 수동 확인(`source = MANUAL`): 관리자가 탐색기·은행 내역에서 성공 여부, 토큰, 수신 주소, 금액을 확인한다. `BANK_API`·`CHAIN_API`, `externalReference`는 연동용 자리만 있다.
 - 증빙: jpeg/png/webp/pdf, 파일당 10MB, 요청당 5개, 입금당 20개. `assets/settlements/<depositId>/`(분쟁 증빙과 같이 `/assets`로 공개 서빙).

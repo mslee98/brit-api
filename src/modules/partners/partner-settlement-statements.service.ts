@@ -241,6 +241,7 @@ export class PartnerSettlementStatementsService {
       partnerId,
       { type: PartnerSettlementGenerationType.MANUAL, periodEnd },
       { userId: actorUserId, ipAddress },
+      now,
     );
     return PartnerSettlementStatementResponseDto.from(
       statement as PartnerSettlementStatementEntity,
@@ -267,6 +268,7 @@ export class PartnerSettlementStatementsService {
       partnerId,
       { type: PartnerSettlementGenerationType.SCHEDULED, period },
       { userId: null, ipAddress: null },
+      now,
     );
   }
 
@@ -470,6 +472,7 @@ export class PartnerSettlementStatementsService {
     partnerId: string,
     request: GenerateRequest,
     actor: Actor,
+    now: Date,
   ): Promise<PartnerSettlementStatementEntity | null> {
     const isManual = request.type === PartnerSettlementGenerationType.MANUAL;
     const periodEnd = isManual ? request.periodEnd : request.period.end;
@@ -495,6 +498,22 @@ export class PartnerSettlementStatementsService {
           throw PartnerDomainException.settlementPeriodInvalid();
         }
         return null;
+      }
+      // 무효로 만든 기간은 스케줄러가 다시 만들지 않는다 — 풀린 수수료는 다음 기간에 이월되고,
+      // 같은 기간을 다시 묶을지는 관리자가 수동 생성으로 정한다.
+      if (!isManual) {
+        const isVoidedPeriod = await manager
+          .getRepository(PartnerSettlementStatementEntity)
+          .exists({
+            where: {
+              partnerId,
+              periodEnd,
+              status: PartnerSettlementStatementStatus.VOID,
+            },
+          });
+        if (isVoidedPeriod) {
+          return null;
+        }
       }
 
       // 기간 끝 전 확정 수수료 중 유효한 귀속이 없는 것 — 행 잠금으로 동시 귀속을 막는다
@@ -560,6 +579,10 @@ export class PartnerSettlementStatementsService {
         };
       });
 
+      // 0원 수수료(0% 프로모션·원 미만 버림)만 묶이면 받을 돈이 없다 — 입금 없이 바로 정산 완료
+      const totalAmount = addAmount(currentAmount, carriedAmount);
+      const isSettledOnCreate = BigInt(totalAmount) === 0n;
+
       const statementRepository = manager.getRepository(
         PartnerSettlementStatementEntity,
       );
@@ -577,10 +600,12 @@ export class PartnerSettlementStatementsService {
           currentAmount,
           carriedCount,
           carriedAmount,
-          totalAmount: addAmount(currentAmount, carriedAmount),
+          totalAmount,
           paidAmount: '0',
-          status: PartnerSettlementStatementStatus.ISSUED,
-          paidAt: null,
+          status: isSettledOnCreate
+            ? PartnerSettlementStatementStatus.PAID
+            : PartnerSettlementStatementStatus.ISSUED,
+          paidAt: isSettledOnCreate ? now : null,
           voidedAt: null,
           voidedByUserId: null,
           voidReasonCode: null,
@@ -603,6 +628,14 @@ export class PartnerSettlementStatementsService {
           }),
         ),
       );
+      if (isSettledOnCreate) {
+        await this.markAccruals(
+          manager,
+          items.map((item) => item.accrualId),
+          PartnerFeeAccrualStatus.SETTLED,
+          now,
+        );
+      }
 
       const afterData = {
         statementNumber: statement.statementNumber,

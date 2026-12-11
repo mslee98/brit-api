@@ -66,3 +66,11 @@ export function usdtToKrw(assetAmount: string, exchangeRate: string): string {
     toScaled(exchangeRate, RATE_SCALE, 4);
   return (product / (USDT_SCALE * RATE_SCALE)).toString();
 }
+
+/**
+ * TXID 한 가지 형태 — 소문자, `0x` 없음.
+ * EVM 체인은 `0x`를 붙여 쓰기도 해서, 그대로 두면 같은 전송이 두 번 등록된다.
+ */
+export function normalizeTxHash(txHash: string): string {
+  return txHash.trim().toLowerCase().replace(/^0x/, '');
+}
