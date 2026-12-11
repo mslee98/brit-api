@@ -507,7 +507,7 @@ type ExchangeInput = {
   type: PartnerExchangeType;
   amount: string;
   orderId: string;
-  /** 업체가 성공을 알렸지만 Brit이 증빙(DEBIT 응답)을 못 받은 경우 → 업체 결과 확인 필요 */
+  /** 차감 응답의 업체 거래 ID가 전환에 기록된 ID와 달라 증빙이 맞지 않는 경우 → 업체 결과 확인 필요 */
   isMissingEvidence?: boolean;
 };
 
@@ -558,22 +558,23 @@ async function runExchange(
       partnerTransactionId,
     ],
   );
-  if (!input.isMissingEvidence) {
-    await dataSource.query(
-      `INSERT INTO partner_exchange_attempts (partner_exchange_id, attempt_no, attempt_type,
-         request_id, result, partner_status, partner_transaction_id, http_status, completed_at)
-       VALUES ($1, 1, $2, gen_random_uuid(), $3, $4, $5, 200, now())`,
-      [
-        exchangeId,
-        input.type === PartnerExchangeType.CHARGE
-          ? PartnerExchangeAttemptType.CREDIT
-          : PartnerExchangeAttemptType.DEBIT,
-        PartnerExchangeAttemptResult.SUCCEEDED,
-        PartnerExternalResultStatus.SUCCEEDED,
-        partnerTransactionId,
-      ],
-    );
-  }
+  // 외부 결과가 성공이면 업체 호출 기록도 있다. 증빙 불일치 건은 응답 거래 ID만 다르게 남긴다
+  await dataSource.query(
+    `INSERT INTO partner_exchange_attempts (partner_exchange_id, attempt_no, attempt_type,
+       request_id, result, partner_status, partner_transaction_id, http_status, completed_at)
+     VALUES ($1, 1, $2, gen_random_uuid(), $3, $4, $5, 200, now())`,
+    [
+      exchangeId,
+      input.type === PartnerExchangeType.CHARGE
+        ? PartnerExchangeAttemptType.CREDIT
+        : PartnerExchangeAttemptType.DEBIT,
+      PartnerExchangeAttemptResult.SUCCEEDED,
+      PartnerExternalResultStatus.SUCCEEDED,
+      input.isMissingEvidence
+        ? `${partnerTransactionId}-debit`
+        : partnerTransactionId,
+    ],
+  );
   // 워커가 업체 서버를 부르지 않게 작업을 끝난 상태로 둔다
   await dataSource.query(
     `UPDATE partner_exchange_jobs SET status = $2, completed_at = now() WHERE partner_exchange_id = $1`,
