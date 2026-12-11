@@ -777,6 +777,13 @@ export class PartnerDomainException {
     });
   }
 
+  static settlementEvidenceNotFound(): NotFoundException {
+    return new NotFoundException({
+      code: 'PARTNER_SETTLEMENT_EVIDENCE_NOT_FOUND',
+      message: '증빙 파일을 찾을 수 없어요.',
+    });
+  }
+
   static settlementEvidenceInvalid(detail: string): BadRequestException {
     return new BadRequestException({
       code: 'PARTNER_SETTLEMENT_EVIDENCE_INVALID',

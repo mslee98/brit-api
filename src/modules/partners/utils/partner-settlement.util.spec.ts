@@ -1,5 +1,10 @@
+import { DataSource, QueryFailedError } from 'typeorm';
+
+import { PartnerSettlementEntityType } from '../domain/enums/partner-settlement-event.enum';
 import {
   buildSettlementNumber,
+  findSettlementEvents,
+  retryOnSettlementNumberCollision,
   hashSettlementDepositRequest,
   normalizeTxHash,
   usdtToKrw,
@@ -75,5 +80,52 @@ describe('hashSettlementDepositRequest', () => {
         allocations: base.allocations.slice(1),
       }),
     ).not.toBe(hash);
+  });
+});
+
+function uniqueViolation(constraint: string): QueryFailedError {
+  return new QueryFailedError('INSERT', [], {
+    code: '23505',
+    constraint,
+  } as unknown as Error);
+}
+
+describe('retryOnSettlementNumberCollision', () => {
+  it('번호가 겹치면 다시 돌려 성공한다', async () => {
+    const run = jest
+      .fn()
+      .mockRejectedValueOnce(
+        uniqueViolation('ux_partner_settlement_deposits_number'),
+      )
+      .mockResolvedValueOnce('ok');
+    await expect(retryOnSettlementNumberCollision(run)).resolves.toBe('ok');
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it('3번 모두 겹치면 마지막 오류를 던진다', async () => {
+    const error = uniqueViolation('ux_partner_settlement_statements_number');
+    const run = jest.fn().mockRejectedValue(error);
+    await expect(retryOnSettlementNumberCollision(run)).rejects.toBe(error);
+    expect(run).toHaveBeenCalledTimes(3);
+  });
+
+  it('번호가 아닌 unique 위반은 바로 던진다', async () => {
+    const error = uniqueViolation('ux_partner_settlement_deposits_bank_tx');
+    const run = jest.fn().mockRejectedValue(error);
+    await expect(retryOnSettlementNumberCollision(run)).rejects.toBe(error);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('findSettlementEvents', () => {
+  it('조회할 id가 하나도 없으면 DB를 부르지 않는다', async () => {
+    const getRepository = jest.fn();
+    const dataSource = { getRepository } as unknown as DataSource;
+    await expect(
+      findSettlementEvents(dataSource, [
+        { entityType: PartnerSettlementEntityType.ALLOCATION, ids: [] },
+      ]),
+    ).resolves.toEqual([]);
+    expect(getRepository).not.toHaveBeenCalled();
   });
 });

@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   Headers,
   HttpCode,
   Param,
@@ -10,6 +11,7 @@ import {
   Put,
   Query,
   Req,
+  StreamableFile,
   UploadedFiles,
   UseGuards,
   UseInterceptors,
@@ -23,6 +25,7 @@ import {
   ApiHeader,
   ApiOkResponse,
   ApiOperation,
+  ApiProduces,
   ApiTags,
 } from '@nestjs/swagger';
 import type { Request } from 'express';
@@ -271,6 +274,30 @@ export class AdminPartnerSettlementsController {
       depositId,
       files,
     );
+  }
+
+  @Get('settlement-deposits/:depositId/files/:fileId')
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: '입금 증빙 내려받기 (비공개 — 관리자 인증 필요)',
+  })
+  @ApiProduces('image/jpeg', 'image/png', 'image/webp', 'application/pdf')
+  @ApiOkResponse({ schema: { type: 'string', format: 'binary' } })
+  async downloadFile(
+    @Param('partnerId', ParseUUIDPipe) partnerId: string,
+    @Param('depositId', ParseUUIDPipe) depositId: string,
+    @Param('fileId', ParseUUIDPipe) fileId: string,
+  ): Promise<StreamableFile> {
+    const file = await this.depositsService.openFile(
+      partnerId,
+      depositId,
+      fileId,
+    );
+    return new StreamableFile(file.stream, {
+      type: file.mimeType,
+      length: file.sizeBytes,
+      disposition: `inline; filename*=UTF-8''${encodeURIComponent(file.originalName)}`,
+    });
   }
 
   @Post('settlement-deposits/:depositId/cancel')

@@ -85,7 +85,7 @@ Admin 준비: `POST .../assets`, `POST .../user-links`, 해제 `POST .../user-li
 
 **정산서** `partner_settlement_statements` + 항목 `partner_settlement_statement_items`
 
-- 스케줄러(5분 `@Interval`)가 MANUAL이 아닌 업체마다 **마지막 유효 정산서 이후 마감된 기간을 오래된 순으로 하나씩** 만든다(누락 정산 복구, 업체당 한 번에 최대 31기간). 수수료가 없는 기간·무효로 만든 기간은 건너뛰고, 한 기간이 실패하면 그 업체는 거기서 멈췄다가 다음 실행에서 같은 기간부터 다시 한다. 스케줄러가 멈췄던 기간의 수수료는 이월이 아니라 제 기간 정산서로 들어간다. 관리자는 `periodEnd`를 주고 수동으로 만들 수 있다.
+- 스케줄러(5분 `@Interval`)는 유효 정산서에 귀속되지 않은 확정 수수료가 있고 지금 정책이 MANUAL이 아닌 업체만 한 번의 쿼리로 골라(`findScheduledTargetPartnerIds`), 그 업체마다 **마지막 유효 정산서 이후 마감된 기간을 오래된 순으로 하나씩** 만든다(누락 정산 복구, 업체당 한 번에 최대 31기간). 수수료가 없는 기간·무효로 만든 기간은 건너뛰고, 한 기간이 실패하면 그 업체는 거기서 멈췄다가 다음 실행에서 같은 기간부터 다시 한다. 스케줄러가 멈췄던 기간의 수수료는 이월이 아니라 제 기간 정산서로 들어간다. 관리자는 `periodEnd`를 주고 수동으로 만들 수 있다.
 - **최초 정산**(`generationType = INITIAL`): 유효 정산서가 아직 없는 업체는, 정산 적용 시각(업체의 첫 정산 정책 `created_at` — 기존 업체는 이관 시각, 새 업체는 생성 시각) 직전 기간 경계까지의 미정산 수수료를 한 장으로 따로 묶는다. 기간 시작은 가장 오래된 수수료, 전부 당기다. 그 뒤부터 정기 정산이다.
 - 이미 만든 정산서는 스케줄러가 다시 계산·수정하지 않는다.
 - 대상: `accrued_at < periodEnd`, `status = ACCRUED`, 유효 항목이 없는 수수료. CHARGE·REDEEM을 한 정산서에 합친다. `periodStart` 이상은 **당기**, 그 전(무효로 풀린 항목, 기간 마감 뒤 늦게 기록된 수수료)은 **이월**(`isCarriedOver`). 금액·건수를 `current*`·`carried*`로 나눠 저장한다. 0건이면 만들지 않는다.
@@ -95,15 +95,16 @@ Admin 준비: `POST .../assets`, `POST .../user-links`, 해제 `POST .../user-li
 - 상태: `ISSUED` → `PARTIALLY_PAID` → `PAID`(유효 배분 합 = 합계). 배분이 바뀔 때마다 다시 계산한다. `PAID`가 되면 항목 수수료를 `SETTLED`(`settled_at`), `PAID`에서 풀리면 `ACCRUED`로 되돌린다. 합계가 0원(0% 프로모션·원 미만 버림 수수료만)이면 입금 없이 처음부터 `PAID`로 만든다. 응답의 `outstandingAmount = total − paid`, `isOverdue = dueAt < now && status ∉ {PAID, VOID}`.
 - 무효(`VOID`, **SYS_ADMIN**): `reasonCode`(`DUPLICATE` · `WRONG_PERIOD` · `WRONG_AMOUNT` · `OTHER`) + 사유. 유효 배분이 있으면 `PARTNER_SETTLEMENT_STATEMENT_HAS_ALLOCATIONS` — 배분을 먼저 취소한다. 행은 지우지 않고, 항목은 `released_at`으로 풀려 다음 기간 정산서에 이월된다. 스케줄러는 무효 정산서가 있는 기간(같은 `periodEnd`)을 다시 만들지 않는다 — 같은 기간으로 다시 묶으려면 관리자가 그 `periodEnd`로 수동 생성한다.
 
-**입금** `partner_settlement_deposits` (+ `_files`, `_allocations`)
+**입금** `partner_settlement_deposits` (+ `_files`, `_allocations`, `_refunds`)
 
 - BRIT 법인 계좌·지갑으로 들어온 실제 입금을 관리자가 확인한 뒤 등록한다. 정산서와 별도 엔티티이고, 배분(allocation)으로 연결한다. `Idempotency-Key` 헤더 필수. 같은 키 + 같은 내용 재요청은 같은 입금을 돌려주고, 내용이 다르거나(정규화한 수단별 필드·`depositedAt`·`memo`·`allocations`의 sha256 `request_hash`) 다른 업체면 409 `IDEMPOTENCY_KEY_CONFLICT`(Coin 조정 API와 같은 규칙). 증빙 파일은 별도 API라 비교하지 않는다. 같은 송금을 다른 키로 등록하는 건 TXID 중복 검증(`PARTNER_SETTLEMENT_DEPOSIT_DUPLICATE_TRANSFER`)이 따로 막는다.
 - `USDT`: `network`(`TRON_TRC20` · `ETHEREUM_ERC20` · `BSC_BEP20` · `POLYGON`), `txHash`, `eventIndex`(기본 0), `assetAmount`(소수 6자리), `fromAddress`, `toAddress`, `exchangeRate`, `depositedAt`. `krwAmount = FLOOR(assetAmount × exchangeRate)`를 서버가 계산한다(보낸 값이 다르면 거부). 세 값을 따로 보존한다. `txHash`는 소문자·`0x` 없는 형태로 저장한다(EVM 표기 `0x…`와 같은 거래). 같은 `(network, lower(txHash), eventIndex)`는 취소되지 않은 입금에 한 번만 — `PARTNER_SETTLEMENT_DEPOSIT_DUPLICATE_TRANSFER`.
-- `BANK_TRANSFER`: `depositorName`, `krwAmount`, `depositedAt`, 선택 `bankTransactionId`(업체별 중복 금지).
+- `BANK_TRANSFER`: `depositorName`, `krwAmount`, `depositedAt`, 선택 `bankTransactionId`(취소되지 않은 입금 전체에서 중복 금지 — 같은 법인 계좌 거래를 다른 업체 입금으로 다시 등록할 수 없다, `PARTNER_SETTLEMENT_DEPOSIT_DUPLICATE_TRANSFER`).
 - MVP는 수동 확인(`source = MANUAL`): 관리자가 탐색기·은행 내역에서 성공 여부, 토큰, 수신 주소, 금액을 확인한다. `BANK_API`·`CHAIN_API`, `externalReference`는 연동용 자리만 있다.
-- 증빙: jpeg/png/webp/pdf, 파일당 10MB, 요청당 5개, 입금당 20개. `assets/settlements/<depositId>/`(분쟁 증빙과 같이 `/assets`로 공개 서빙).
+- 증빙: jpeg/png/webp/pdf, 파일당 10MB, 요청당 5개, 입금당 20개. 은행 내역이 담길 수 있어 **비공개** — `<자산 루트>/private/settlements/<depositId>/`(`/assets` 정적 서빙 밖)에 쓰고 `storage_key`(자산 루트 기준 상대 경로)로 남긴다. 응답의 `url`은 관리자 다운로드 API 경로(`/admin/partners/…/files/:fileId`, `Cache-Control: private, no-store`)다. 첨부는 입금 행을 잠근 채 개수 확인 → 파일 쓰기 → 행 저장을 한 트랜잭션으로 해서 동시에 올려도 상한을 넘지 않고, 실패하면 이미 쓴 파일을 지운다. 비공개 전환(`1753740000000`) 전에 올린 파일은 `assets/settlements/`에 남아 있어 그 경로로도 열린다 — 필요하면 옮긴 뒤 `storage_key`를 고친다.
+- 번호(`PS-`·`PD-` + KST 날짜 + 랜덤 6자리)가 겹치면 트랜잭션을 통째로 최대 3번 다시 돌린다.
 - 배분: 입금 잔액(`krw − allocated − refunded`)과 정산서 잔액을 넘지 못한다. 한 입금을 여러 정산서에(일괄), 여러 입금을 한 정산서에(부분) 배분할 수 있다. 초과 입금은 자동 배분하지 않고 미배분(`unallocatedKrwAmount`)으로 남는다. 잠금 순서: 입금 → 정산서(id순).
-- **SYS_ADMIN**: 배분 취소(정산 완료 취소), 입금 확인 취소(시스템 기록만, 그 입금의 유효 배분을 연쇄 취소), 반환 기록(실제 자금 반환, 미배분 잔액 안에서만). 모두 사유 필수, 행은 지우지 않는다.
+- **SYS_ADMIN**: 배분 취소(정산 완료 취소), 입금 확인 취소(시스템 기록만, 그 입금의 유효 배분을 연쇄 취소), 반환 기록(실제 자금 반환, 미배분 잔액 안에서만 — 건별로 `partner_settlement_refunds`에 금액·반환 시각·송금 식별값·사유를 남기고, 입금의 `refunded_krw_amount`는 합계 캐시. 입금 상세 응답 `refunds[]`). 모두 사유 필수, 행은 지우지 않는다.
 
 **이력**: `partner_settlement_events`(정책·정산서·입금·배분의 action, from/to 상태, before/after, 사유, actor, ip)와 관리자 작업은 `audit_logs`(`*_PARTNER_SETTLEMENT_*`)에 같이 남긴다.
 
@@ -117,6 +118,7 @@ Admin 준비: `POST .../assets`, `POST .../user-links`, 해제 `POST .../user-li
 | GET · POST | `settlement-deposits` (POST: `Idempotency-Key`, 선택 `allocations[]`) | ADMIN |
 | GET | `settlement-deposits/:depositId` | ADMIN |
 | POST | `settlement-deposits/:depositId/allocations` · `/files`(multipart `files`) | ADMIN |
+| GET | `settlement-deposits/:depositId/files/:fileId` (증빙 내려받기, 비공개) | ADMIN |
 | POST | `settlement-deposits/:depositId/cancel` · `/refunds` | SYS_ADMIN |
 | POST | `settlement-allocations/:allocationId/cancel` | SYS_ADMIN |
 
@@ -427,6 +429,7 @@ API Secret·Webhook Secret·Operations 서명 키를 회전해도 이전 키를 
 | PARTNER_SETTLEMENT_ALLOCATION_CANCELED | 이미 취소된 배분 (409) |
 | PARTNER_SETTLEMENT_REFUND_EXCEEDS_UNALLOCATED | 반환이 미배분 잔액 초과 (400) |
 | PARTNER_SETTLEMENT_EVIDENCE_INVALID | 증빙 형식·크기·개수 위반 (400) |
+| PARTNER_SETTLEMENT_EVIDENCE_NOT_FOUND | 증빙 파일 없음·다른 업체 경로·저장 파일 유실 (404) |
 
 ---
 

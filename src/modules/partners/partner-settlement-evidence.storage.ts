@@ -1,7 +1,13 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { createReadStream, type ReadStream } from 'fs';
+import { stat } from 'fs/promises';
 
-import { writeAssetFile } from '../../common/utils/asset-file.util';
+import {
+  removeStorageFile,
+  resolveStoragePath,
+  writeStorageFile,
+} from '../../common/utils/asset-file.util';
 import { resolveAssetRootPath } from '../../common/utils/asset-root-path.util';
 import {
   SETTLEMENT_EVIDENCE_EXTENSIONS,
@@ -10,16 +16,27 @@ import {
 import { PartnerDomainException } from './exceptions/partner.exceptions';
 
 export type StoredSettlementEvidence = {
-  url: string;
+  storageKey: string;
   mimeType: string;
   originalName: string;
   sizeBytes: number;
 };
 
-/** 입금 증빙 파일 저장 — 분쟁 증빙과 같은 공유 자산 루트(`assets/settlements/<입금 id>/`) */
+/**
+ * 입금 증빙 파일 저장 — 은행 내역이 담길 수 있어 **비공개**(`<자산 루트>/private/settlements/<입금 id>/`).
+ * 정적 서빙(`/assets`) 밖이라 관리자 다운로드 API로만 읽는다.
+ */
 @Injectable()
 export class PartnerSettlementEvidenceStorage {
+  private readonly logger = new Logger(PartnerSettlementEvidenceStorage.name);
+
   constructor(private readonly configService: ConfigService) {}
+
+  private get assetRoot(): string {
+    return resolveAssetRootPath(
+      this.configService.get<string>('ASSET_ROOT_PATH'),
+    );
+  }
 
   /** 저장 전에 전부 검사해서, 하나라도 틀리면 아무것도 쓰지 않는다 */
   validate(files: Express.Multer.File[]): void {
@@ -46,17 +63,51 @@ export class PartnerSettlementEvidenceStorage {
     depositId: string,
     file: Express.Multer.File,
   ): Promise<StoredSettlementEvidence> {
-    const { url, filename } = await writeAssetFile(
-      resolveAssetRootPath(this.configService.get<string>('ASSET_ROOT_PATH')),
-      ['settlements', depositId],
+    const { storageKey, filename } = await writeStorageFile(
+      this.assetRoot,
+      ['private', 'settlements', depositId],
       SETTLEMENT_EVIDENCE_EXTENSIONS[file.mimetype],
       file.buffer,
     );
     return {
-      url,
+      storageKey,
       mimeType: file.mimetype,
       originalName: (file.originalname || filename).slice(0, 255),
       sizeBytes: file.size,
     };
+  }
+
+  /** DB 저장이 실패했을 때 이미 쓴 파일을 지운다. 지우지 못해도 원래 오류를 가리지 않게 로그만 남긴다 */
+  async removeQuietly(storageKeys: string[]): Promise<void> {
+    for (const storageKey of storageKeys) {
+      try {
+        await removeStorageFile(this.assetRoot, storageKey);
+      } catch (error) {
+        this.logger.warn(
+          `settlement evidence cleanup failed key=${storageKey}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+  }
+
+  /** 다운로드용 스트림. 자산 루트 밖을 가리키거나 파일이 없으면 null */
+  async open(
+    storageKey: string,
+  ): Promise<{ stream: ReadStream; sizeBytes: number } | null> {
+    const target = resolveStoragePath(this.assetRoot, storageKey);
+    if (!target) {
+      return null;
+    }
+    try {
+      const info = await stat(target);
+      if (!info.isFile()) {
+        return null;
+      }
+      return { stream: createReadStream(target), sizeBytes: info.size };
+    } catch {
+      return null;
+    }
   }
 }

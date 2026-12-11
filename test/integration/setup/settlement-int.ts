@@ -1,3 +1,4 @@
+import type { ConfigService } from '@nestjs/config';
 import { DataSource } from 'typeorm';
 
 import { AuditLogService } from '../../../src/modules/admins/audit-log.service';
@@ -35,8 +36,12 @@ export type SettlementServices = {
   deposits: PartnerSettlementDepositsService;
 };
 
-/** AD-7 B 서비스를 실제 DataSource로 만든다 (Nest 모듈·스케줄러 없이) */
-export function createSettlementServices(ds: DataSource): SettlementServices {
+/** AD-7 B 서비스를 실제 DataSource로 만든다 (Nest 모듈·스케줄러 없이).
+ * `assetRoot`를 주면 증빙 저장소를 그 루트로 실제로 만든다 (없으면 증빙 API는 쓰지 않는 테스트용). */
+export function createSettlementServices(
+  ds: DataSource,
+  assetRoot?: string,
+): SettlementServices & { evidenceStorage: PartnerSettlementEvidenceStorage } {
   const auditLogService = new AuditLogService(
     ds.getRepository(AuditLogEntity),
     ds.getRepository(UserEntity),
@@ -54,15 +59,20 @@ export function createSettlementServices(ds: DataSource): SettlementServices {
     auditLogService,
     ds,
   );
+  const evidenceStorage = assetRoot
+    ? new PartnerSettlementEvidenceStorage({
+        get: () => assetRoot,
+      } as unknown as ConfigService)
+    : ({} as PartnerSettlementEvidenceStorage);
   const deposits = new PartnerSettlementDepositsService(
     partnerRepository,
     ds.getRepository(PartnerSettlementDepositEntity),
     statements,
-    {} as PartnerSettlementEvidenceStorage,
+    evidenceStorage,
     auditLogService,
     ds,
   );
-  return { policies, statements, deposits };
+  return { policies, statements, deposits, evidenceStorage };
 }
 
 export async function seedFeePolicy(
@@ -157,4 +167,21 @@ export async function startSettlementAt(
     `UPDATE partner_settlement_policies SET created_at = $2 WHERE partner_id = $1`,
     [partnerId, at],
   );
+}
+
+/** multer가 넘겨주는 메모리 업로드 파일 */
+export function uploadFile(
+  originalname: string,
+  content: string,
+  mimetype = 'application/pdf',
+): Express.Multer.File {
+  const buffer = Buffer.from(content);
+  return {
+    fieldname: 'files',
+    originalname,
+    encoding: '7bit',
+    mimetype,
+    size: buffer.length,
+    buffer,
+  } as Express.Multer.File;
 }

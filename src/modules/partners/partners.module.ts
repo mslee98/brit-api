@@ -34,6 +34,7 @@ import { PartnerFeeAccrualEntity } from './infrastructure/entities/partner-fee-a
 import { PartnerFeePolicyEntity } from './infrastructure/entities/partner-fee-policy.entity';
 import { PartnerSettlementAllocationEntity } from './infrastructure/entities/partner-settlement-allocation.entity';
 import { PartnerSettlementDepositFileEntity } from './infrastructure/entities/partner-settlement-deposit-file.entity';
+import { PartnerSettlementRefundEntity } from './infrastructure/entities/partner-settlement-refund.entity';
 import { PartnerSettlementDepositEntity } from './infrastructure/entities/partner-settlement-deposit.entity';
 import { PartnerSettlementEventEntity } from './infrastructure/entities/partner-settlement-event.entity';
 import { PartnerSettlementPolicyEntity } from './infrastructure/entities/partner-settlement-policy.entity';
@@ -106,6 +107,7 @@ import { PartnersService } from './partners.service';
       PartnerSettlementStatementItemEntity,
       PartnerSettlementDepositEntity,
       PartnerSettlementDepositFileEntity,
+      PartnerSettlementRefundEntity,
       PartnerSettlementAllocationEntity,
       PartnerSettlementEventEntity,
       PartnerCoinWalletEntity,

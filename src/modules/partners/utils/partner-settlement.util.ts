@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'crypto';
-import { EntityManager } from 'typeorm';
+import { Brackets, DataSource, EntityManager, QueryFailedError } from 'typeorm';
 
 import { toKstDateString } from '../../../common/utils/kst-range.util';
 import {
@@ -45,7 +45,108 @@ export async function recordSettlementEvent(
   );
 }
 
-/** `PS-20261211-3F9A1C` 같은 사람이 읽는 번호 (unique 인덱스가 최종 보호) */
+/** 이력 조회 대상 — 한 종류의 엔티티 id 묶음 */
+export type SettlementEventRef = {
+  entityType: PartnerSettlementEntityType;
+  ids: string[];
+};
+
+/** 정산서·입금 상세의 이력 (오래된 순). id가 빈 묶음은 조건에서 뺀다 */
+export async function findSettlementEvents(
+  dataSource: DataSource,
+  refs: SettlementEventRef[],
+): Promise<PartnerSettlementEventEntity[]> {
+  const targets = refs.filter((ref) => ref.ids.length > 0);
+  if (targets.length === 0) {
+    return [];
+  }
+  return dataSource
+    .getRepository(PartnerSettlementEventEntity)
+    .createQueryBuilder('event')
+    .where(
+      new Brackets((where) => {
+        targets.forEach((ref, index) => {
+          where.orWhere(
+            `(event.entityType = :type${index} AND event.entityId IN (:...ids${index}))`,
+            { [`type${index}`]: ref.entityType, [`ids${index}`]: ref.ids },
+          );
+        });
+      }),
+    )
+    .orderBy('event.createdAt', 'ASC')
+    .getMany();
+}
+
+const NUMBER_COLUMNS = {
+  statement: {
+    table: 'partner_settlement_statements',
+    column: 'statement_number',
+  },
+  deposit: { table: 'partner_settlement_deposits', column: 'deposit_number' },
+} as const;
+
+/** id → 정산서·입금 번호 */
+export async function settlementNumbersOf(
+  dataSource: DataSource,
+  kind: keyof typeof NUMBER_COLUMNS,
+  ids: string[],
+): Promise<Map<string, string>> {
+  if (ids.length === 0) {
+    return new Map();
+  }
+  const { table, column } = NUMBER_COLUMNS[kind];
+  const rows: Array<{ id: string; number: string }> = await dataSource.query(
+    `SELECT id, ${column} AS number FROM ${table} WHERE id = ANY($1::uuid[])`,
+    [[...new Set(ids)]],
+  );
+  return new Map(rows.map((row) => [row.id, row.number]));
+}
+
+/** unique 위반이면 제약 이름, 아니면 null */
+export function uniqueViolationConstraint(error: unknown): string | null {
+  if (!(error instanceof QueryFailedError)) {
+    return null;
+  }
+  const driverError = error.driverError as {
+    code?: unknown;
+    constraint?: unknown;
+  } | null;
+  if (driverError?.code !== '23505') {
+    return null;
+  }
+  return typeof driverError.constraint === 'string'
+    ? driverError.constraint
+    : null;
+}
+
+const SETTLEMENT_NUMBER_CONSTRAINTS = new Set([
+  'ux_partner_settlement_statements_number',
+  'ux_partner_settlement_deposits_number',
+]);
+const SETTLEMENT_NUMBER_MAX_ATTEMPTS = 3;
+
+/**
+ * 정산서·입금 번호(날짜 + 랜덤 6자리)가 겹치면 트랜잭션을 통째로 다시 돌린다 (최대 3번).
+ * `run`은 매번 번호를 새로 만들어야 한다. 다른 오류는 바로 던진다.
+ */
+export async function retryOnSettlementNumberCollision<T>(
+  run: () => Promise<T>,
+): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await run();
+    } catch (error) {
+      const constraint = uniqueViolationConstraint(error);
+      const isNumberCollision =
+        constraint !== null && SETTLEMENT_NUMBER_CONSTRAINTS.has(constraint);
+      if (!isNumberCollision || attempt >= SETTLEMENT_NUMBER_MAX_ATTEMPTS) {
+        throw error;
+      }
+    }
+  }
+}
+
+/** `PS-20261211-3F9A1C` 같은 사람이 읽는 번호 (unique 인덱스가 최종 보호, 겹치면 다시 시도) */
 export function buildSettlementNumber(prefix: 'PS' | 'PD', at: Date): string {
   const date = toKstDateString(at).replaceAll('-', '');
   return `${prefix}-${date}-${randomBytes(3).toString('hex').toUpperCase()}`;

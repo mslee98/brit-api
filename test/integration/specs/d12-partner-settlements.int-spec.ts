@@ -3,9 +3,14 @@
  * 입금 배분·부분/일괄/초과 입금, 취소·무효·재정산, 송금 중복 방지·멱등(request_hash),
  * 정산 정책 이관, 받을 돈 집계를 실제 Postgres로 검증한다.
  */
+import { mkdtemp, readdir, rm } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import type { Readable } from 'stream';
 import { DataSource } from 'typeorm';
 
 import { SEED_PARTNER_SETTLEMENT_POLICIES_SQL } from '../../../src/database/migrations/1753710000000-AddPartnerSettlements';
+import { BACKFILL_PARTNER_SETTLEMENT_REFUNDS_SQL } from '../../../src/database/migrations/1753740000000-SettlementHardening';
 import { PartnerDashboardService } from '../../../src/modules/dashboards/partner-dashboard.service';
 import { PartnerSettlementAllocationStatus } from '../../../src/modules/partners/domain/enums/partner-settlement-allocation-status.enum';
 import { PartnerSettlementCycle } from '../../../src/modules/partners/domain/enums/partner-settlement-cycle.enum';
@@ -29,6 +34,7 @@ import {
   seedAccrualAt,
   seedFeePolicy,
   startSettlementAt,
+  uploadFile,
   usdtDeposit,
 } from '../setup/settlement-int';
 import { PartnerFeeTarget } from '../../../src/modules/partners/domain/enums/partner-fee-target.enum';
@@ -817,6 +823,243 @@ describe('D12 업체 정산 (실제 SQL)', () => {
       `SELECT COUNT(*)::int AS count FROM partner_settlement_deposits`,
     );
     expect(count).toBe(1);
+  });
+
+  it('은행 거래번호는 업체가 달라도 한 번만 · 취소하면 다시 등록할 수 있다', async () => {
+    const { ds, shop, actor } = await seedShop();
+    const other = await seedRedeemFixture(ds);
+    const { deposits } = createSettlementServices(ds);
+
+    const first = await deposits.record(
+      actor,
+      shop.partner.id,
+      bankDeposit('1000', { bankTransactionId: 'BANK-TX-1' }),
+      'key-bank-1',
+      NOW,
+    );
+    // 같은 법인 계좌 거래를 다른 업체 입금으로 또 등록할 수 없다
+    await expect(
+      deposits.record(
+        actor,
+        other.partner.id,
+        bankDeposit('1000', { bankTransactionId: 'BANK-TX-1' }),
+        'key-bank-2',
+        NOW,
+      ),
+    ).rejects.toMatchObject(
+      codeOf('PARTNER_SETTLEMENT_DEPOSIT_DUPLICATE_TRANSFER'),
+    );
+
+    await deposits.cancelDeposit(actor, shop.partner.id, first.id, {
+      reason: '업체를 잘못 고름',
+    });
+    const moved = await deposits.record(
+      actor,
+      other.partner.id,
+      bankDeposit('1000', { bankTransactionId: 'BANK-TX-1' }),
+      'key-bank-3',
+      NOW,
+    );
+    expect(moved.partnerId).toBe(other.partner.id);
+  });
+
+  it('반환은 건별로 남고 합계 캐시와 맞는다 · 옛 반환 이력은 이관 SQL로 옮긴다', async () => {
+    const { ds, shop, actor } = await seedShop();
+    const { deposits } = createSettlementServices(ds);
+    const deposit = await deposits.record(
+      actor,
+      shop.partner.id,
+      bankDeposit('5000'),
+      'key-refunds',
+      NOW,
+    );
+
+    await deposits.recordRefund(actor, shop.partner.id, deposit.id, {
+      krwAmount: '1000',
+      refundedAt: '2026-12-11T02:00:00.000Z',
+      reference: 'REFUND-1',
+      reason: '초과 입금 일부 반환',
+    });
+    const detail = await deposits.recordRefund(
+      actor,
+      shop.partner.id,
+      deposit.id,
+      {
+        krwAmount: '1500',
+        refundedAt: '2026-12-11T03:00:00.000Z',
+        reason: '초과 입금 나머지 반환',
+      },
+    );
+    expect(detail.refundedKrwAmount).toBe('2500');
+    expect(
+      detail.refunds.map((refund) => [
+        refund.krwAmount,
+        refund.refundedAt,
+        refund.reference,
+      ]),
+    ).toEqual([
+      ['1000', '2026-12-11T02:00:00.000Z', 'REFUND-1'],
+      ['1500', '2026-12-11T03:00:00.000Z', null],
+    ]);
+
+    // 이관: 반환 행이 없던 시절의 이력만 남은 상태를 만들고 SQL로 옮긴다 (두 번 돌려도 한 번만)
+    await ds.query(`DELETE FROM partner_settlement_refunds`);
+    await ds.query(BACKFILL_PARTNER_SETTLEMENT_REFUNDS_SQL);
+    await ds.query(BACKFILL_PARTNER_SETTLEMENT_REFUNDS_SQL);
+    const backfilled = await deposits.getDetail(shop.partner.id, deposit.id);
+    expect(
+      backfilled.refunds.map((refund) => [
+        refund.krwAmount,
+        refund.reference,
+        refund.reason,
+      ]),
+    ).toEqual([
+      ['1000', 'REFUND-1', '초과 입금 일부 반환'],
+      ['1500', null, '초과 입금 나머지 반환'],
+    ]);
+  });
+
+  it('증빙은 비공개 경로에 저장하고 API로만 내려준다 · 상한 초과·저장 실패면 파일을 남기지 않는다', async () => {
+    const { ds, shop, actor } = await seedShop();
+    const assetRoot = await mkdtemp(join(tmpdir(), 'brit-settlement-'));
+    try {
+      const { deposits, evidenceStorage } = createSettlementServices(
+        ds,
+        assetRoot,
+      );
+      const deposit = await deposits.record(
+        actor,
+        shop.partner.id,
+        bankDeposit('1000'),
+        'key-files',
+        NOW,
+      );
+
+      const attached = await deposits.attachFiles(
+        actor,
+        shop.partner.id,
+        deposit.id,
+        [uploadFile('이체증.pdf', 'transfer-receipt')],
+      );
+      const [file] = attached.files;
+      expect(file.url).toBe(
+        `/admin/partners/${shop.partner.id}/settlement-deposits/${deposit.id}/files/${file.id}`,
+      );
+      const [{ storage_key: storageKey }]: Array<{ storage_key: string }> =
+        await ds.query(
+          `SELECT storage_key FROM partner_settlement_deposit_files WHERE id = $1`,
+          [file.id],
+        );
+      expect(storageKey).toMatch(
+        new RegExp(`^private/settlements/${deposit.id}/.+\\.pdf$`),
+      );
+
+      const opened = await deposits.openFile(
+        shop.partner.id,
+        deposit.id,
+        file.id,
+      );
+      const chunks: Buffer[] = [];
+      for await (const chunk of opened.stream as Readable) {
+        chunks.push(chunk as Buffer);
+      }
+      expect(Buffer.concat(chunks).toString()).toBe('transfer-receipt');
+      expect(opened).toMatchObject({
+        mimeType: 'application/pdf',
+        originalName: '이체증.pdf',
+      });
+      // 다른 업체 경로로는 열 수 없다
+      const other = await seedRedeemFixture(ds);
+      await expect(
+        deposits.openFile(other.partner.id, deposit.id, file.id),
+      ).rejects.toMatchObject(codeOf('PARTNER_SETTLEMENT_EVIDENCE_NOT_FOUND'));
+
+      const depositDir = join(assetRoot, 'private', 'settlements', deposit.id);
+      // 저장 도중 실패 → 먼저 쓴 파일도 지운다
+      const save = evidenceStorage.save.bind(evidenceStorage);
+      const saveSpy = jest
+        .spyOn(evidenceStorage, 'save')
+        .mockImplementationOnce(save)
+        .mockRejectedValueOnce(new Error('disk full'));
+      await expect(
+        deposits.attachFiles(actor, shop.partner.id, deposit.id, [
+          uploadFile('a.pdf', 'a'),
+          uploadFile('b.pdf', 'b'),
+        ]),
+      ).rejects.toThrow('disk full');
+      saveSpy.mockRestore();
+      expect(await readdir(depositDir)).toHaveLength(1);
+
+      // 입금당 20개 상한 — 동시에 올려도 넘지 않는다
+      const batch = () =>
+        deposits.attachFiles(
+          actor,
+          shop.partner.id,
+          deposit.id,
+          Array.from({ length: 5 }, (_, index) =>
+            uploadFile(`${index}.pdf`, `${index}`),
+          ),
+        );
+      const results = await Promise.allSettled([
+        batch(),
+        batch(),
+        batch(),
+        batch(),
+      ]);
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(3);
+      const [{ count }]: Array<{ count: number }> = await ds.query(
+        `SELECT COUNT(*)::int AS count FROM partner_settlement_deposit_files WHERE deposit_id = $1`,
+        [deposit.id],
+      );
+      expect(count).toBe(16);
+      expect(await readdir(depositDir)).toHaveLength(16);
+    } finally {
+      await rm(assetRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('스케줄러 대상: 미귀속 수수료가 있고 수동 정산이 아닌 업체만', async () => {
+    const { ds, shop, actor } = await seedShop();
+    const idle = await seedRedeemFixture(ds);
+    const manual = await seedRedeemFixture(ds);
+    const manualPolicy = await seedFeePolicy(ds, manual);
+    await seedAccrualAt(
+      ds,
+      manual,
+      manualPolicy,
+      '2026-12-10T03:00:00.000Z',
+      '1000',
+    );
+    const { statements, policies } = createSettlementServices(ds);
+    await policies.change(
+      actor.userId,
+      manual.partner.id,
+      {
+        cycle: PartnerSettlementCycle.MANUAL,
+        cutoffHour: 0,
+        paymentDueDays: 3,
+        reason: '계약상 수동 정산',
+      },
+      null,
+    );
+
+    const targets = await statements.findScheduledTargetPartnerIds();
+    expect(targets).toEqual([shop.partner.id]);
+    expect(targets).not.toContain(idle.partner.id);
+
+    // 다 묶이면(D는 아직 기간 전이라 남는다) 그래도 대상 — D까지 수동으로 묶으면 빠진다
+    await statements.generateScheduled(shop.partner.id, NOW);
+    expect(await statements.findScheduledTargetPartnerIds()).toEqual([
+      shop.partner.id,
+    ]);
+    await statements.createManual(
+      actor.userId,
+      shop.partner.id,
+      NOW,
+      null,
+      NOW,
+    );
+    expect(await statements.findScheduledTargetPartnerIds()).toEqual([]);
   });
 
   it('이관: 정산 값이 하나면 그 값, 갈리면 확인 필요, 정책이 없으면 일 정산', async () => {

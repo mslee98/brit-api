@@ -18,6 +18,7 @@ import { PartnerSettlementVoidReason } from '../domain/enums/partner-settlement-
 import { UsdtNetwork } from '../domain/enums/usdt-network.enum';
 import { PartnerSettlementAllocationEntity } from '../infrastructure/entities/partner-settlement-allocation.entity';
 import { PartnerSettlementDepositFileEntity } from '../infrastructure/entities/partner-settlement-deposit-file.entity';
+import { PartnerSettlementRefundEntity } from '../infrastructure/entities/partner-settlement-refund.entity';
 import { PartnerSettlementDepositEntity } from '../infrastructure/entities/partner-settlement-deposit.entity';
 import { PartnerSettlementEventEntity } from '../infrastructure/entities/partner-settlement-event.entity';
 import { PartnerSettlementPolicyEntity } from '../infrastructure/entities/partner-settlement-policy.entity';
@@ -257,7 +258,13 @@ export class PartnerSettlementStatementDetailResponseDto extends PartnerSettleme
 
 export class PartnerSettlementDepositFileResponseDto {
   @ApiProperty() id!: string;
-  @ApiProperty() url!: string;
+  @ApiProperty({
+    description:
+      '관리자 다운로드 API 경로 (`/v1` 뒤, 인증 필요). 정적 공개 URL이 아니다',
+    example:
+      '/admin/partners/:partnerId/settlement-deposits/:depositId/files/:fileId',
+  })
+  url!: string;
   @ApiProperty() mimeType!: string;
   @ApiProperty() originalName!: string;
   @ApiProperty() sizeBytes!: number;
@@ -266,14 +273,41 @@ export class PartnerSettlementDepositFileResponseDto {
 
   static from(
     entity: PartnerSettlementDepositFileEntity,
+    partnerId: string,
   ): PartnerSettlementDepositFileResponseDto {
     const dto = new PartnerSettlementDepositFileResponseDto();
     dto.id = entity.id;
-    dto.url = entity.url;
+    dto.url = `/admin/partners/${partnerId}/settlement-deposits/${entity.depositId}/files/${entity.id}`;
     dto.mimeType = entity.mimeType;
     dto.originalName = entity.originalName;
     dto.sizeBytes = entity.sizeBytes;
     dto.uploadedByUserId = entity.uploadedByUserId;
+    dto.createdAt = entity.createdAt.toISOString();
+    return dto;
+  }
+}
+
+/** 실제 자금 반환 1건 */
+export class PartnerSettlementRefundResponseDto {
+  @ApiProperty() id!: string;
+  @ApiProperty() krwAmount!: string;
+  @ApiProperty() refundedAt!: string;
+  @ApiProperty({ nullable: true, type: String, description: '송금 식별값' })
+  reference!: string | null;
+  @ApiProperty() reason!: string;
+  @ApiProperty() recordedByUserId!: string;
+  @ApiProperty() createdAt!: string;
+
+  static from(
+    entity: PartnerSettlementRefundEntity,
+  ): PartnerSettlementRefundResponseDto {
+    const dto = new PartnerSettlementRefundResponseDto();
+    dto.id = entity.id;
+    dto.krwAmount = entity.krwAmount;
+    dto.refundedAt = entity.refundedAt.toISOString();
+    dto.reference = entity.reference;
+    dto.reason = entity.reason;
+    dto.recordedByUserId = entity.recordedByUserId;
     dto.createdAt = entity.createdAt.toISOString();
     return dto;
   }
@@ -375,6 +409,9 @@ export class PartnerSettlementDepositDetailResponseDto extends PartnerSettlement
 
   @ApiProperty({ type: [PartnerSettlementAllocationResponseDto] })
   allocations!: PartnerSettlementAllocationResponseDto[];
+
+  @ApiProperty({ type: [PartnerSettlementRefundResponseDto] })
+  refunds!: PartnerSettlementRefundResponseDto[];
 
   @ApiProperty({ type: [PartnerSettlementEventResponseDto] })
   events!: PartnerSettlementEventResponseDto[];

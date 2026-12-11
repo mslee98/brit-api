@@ -1,11 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import {
-  DataSource,
-  EntityManager,
-  QueryFailedError,
-  Repository,
-} from 'typeorm';
+import type { ReadStream } from 'fs';
+import { DataSource, EntityManager, Repository } from 'typeorm';
 
 import { buildPaginationMeta } from '../../common/dto/pagination-query.dto';
 import { AuditLogService } from '../admins/audit-log.service';
@@ -41,12 +37,13 @@ import {
   PartnerSettlementDepositResponseDto,
   PartnerSettlementEventResponseDto,
   PartnerSettlementPage,
+  PartnerSettlementRefundResponseDto,
 } from './dto/partner-settlement-response.dto';
 import { PartnerDomainException } from './exceptions/partner.exceptions';
 import { PartnerSettlementAllocationEntity } from './infrastructure/entities/partner-settlement-allocation.entity';
 import { PartnerSettlementDepositFileEntity } from './infrastructure/entities/partner-settlement-deposit-file.entity';
 import { PartnerSettlementDepositEntity } from './infrastructure/entities/partner-settlement-deposit.entity';
-import { PartnerSettlementEventEntity } from './infrastructure/entities/partner-settlement-event.entity';
+import { PartnerSettlementRefundEntity } from './infrastructure/entities/partner-settlement-refund.entity';
 import { PartnerSettlementStatementEntity } from './infrastructure/entities/partner-settlement-statement.entity';
 import { PartnerEntity } from './infrastructure/entities/partner.entity';
 import {
@@ -56,9 +53,13 @@ import {
 import { PartnerSettlementStatementsService } from './partner-settlement-statements.service';
 import {
   buildSettlementNumber,
-  normalizeTxHash,
+  findSettlementEvents,
   hashSettlementDepositRequest,
+  normalizeTxHash,
   recordSettlementEvent,
+  retryOnSettlementNumberCollision,
+  settlementNumbersOf,
+  uniqueViolationConstraint,
   usdtToKrw,
 } from './utils/partner-settlement.util';
 
@@ -84,22 +85,6 @@ const DUPLICATE_TRANSFER_CONSTRAINTS = new Set([
   'ux_partner_settlement_deposits_chain_transfer',
   'ux_partner_settlement_deposits_bank_tx',
 ]);
-
-function uniqueViolationConstraint(error: unknown): string | null {
-  if (!(error instanceof QueryFailedError)) {
-    return null;
-  }
-  const driverError = error.driverError as {
-    code?: unknown;
-    constraint?: unknown;
-  } | null;
-  if (driverError?.code !== '23505') {
-    return null;
-  }
-  return typeof driverError.constraint === 'string'
-    ? driverError.constraint
-    : '';
-}
 
 /** 입금 금액 정보 (감사·이력용 최소 값) */
 function depositData(
@@ -183,47 +168,45 @@ export class PartnerSettlementDepositsService {
     if (!deposit) {
       throw PartnerDomainException.settlementDepositNotFound();
     }
-    const [files, allocations] = await Promise.all([
+    const [files, allocations, refunds] = await Promise.all([
       this.dataSource
         .getRepository(PartnerSettlementDepositFileEntity)
         .find({ where: { depositId }, order: { createdAt: 'ASC' } }),
       this.dataSource
         .getRepository(PartnerSettlementAllocationEntity)
         .find({ where: { depositId }, order: { createdAt: 'ASC' } }),
+      this.dataSource
+        .getRepository(PartnerSettlementRefundEntity)
+        .find({ where: { depositId }, order: { createdAt: 'ASC' } }),
     ]);
-    const statementNumbers = await this.statementNumbersOf(
+    const statementNumbers = await settlementNumbersOf(
+      this.dataSource,
+      'statement',
       allocations.map((row) => row.statementId),
     );
-    const events = await this.dataSource
-      .getRepository(PartnerSettlementEventEntity)
-      .createQueryBuilder('event')
-      .where(
-        `(event.entityType = :depositType AND event.entityId = :depositId)
-         OR (event.entityType = :allocationType AND event.entityId IN (:...allocationIds))`,
-        {
-          depositType: PartnerSettlementEntityType.DEPOSIT,
-          depositId,
-          allocationType: PartnerSettlementEntityType.ALLOCATION,
-          allocationIds: allocations.length
-            ? allocations.map((row) => row.id)
-            : ['00000000-0000-0000-0000-000000000000'],
-        },
-      )
-      .orderBy('event.createdAt', 'ASC')
-      .getMany();
+    const events = await findSettlementEvents(this.dataSource, [
+      { entityType: PartnerSettlementEntityType.DEPOSIT, ids: [depositId] },
+      {
+        entityType: PartnerSettlementEntityType.ALLOCATION,
+        ids: allocations.map((row) => row.id),
+      },
+    ]);
 
     const detail = Object.assign(
       new PartnerSettlementDepositDetailResponseDto(),
       PartnerSettlementDepositResponseDto.from(deposit),
     );
     detail.files = files.map((row) =>
-      PartnerSettlementDepositFileResponseDto.from(row),
+      PartnerSettlementDepositFileResponseDto.from(row, partnerId),
     );
     detail.allocations = allocations.map((row) =>
       PartnerSettlementAllocationResponseDto.from(row, {
         depositNumber: deposit.depositNumber,
         statementNumber: statementNumbers.get(row.statementId) ?? null,
       }),
+    );
+    detail.refunds = refunds.map((row) =>
+      PartnerSettlementRefundResponseDto.from(row),
     );
     detail.events = events.map((row) =>
       PartnerSettlementEventResponseDto.from(row),
@@ -276,66 +259,69 @@ export class PartnerSettlementDepositsService {
     }
 
     try {
-      const depositId = await this.dataSource.transaction(async (manager) => {
-        const repository = manager.getRepository(
-          PartnerSettlementDepositEntity,
-        );
-        const deposit = await repository.save(
-          repository.create({
-            depositNumber: buildSettlementNumber('PD', now),
-            partnerId,
-            method: dto.method,
-            source: PartnerSettlementDepositSource.MANUAL,
-            externalReference: null,
-            ...fields,
-            depositedAt,
-            memo,
-            status: PartnerSettlementDepositStatus.CONFIRMED,
-            allocatedKrwAmount: '0',
-            refundedKrwAmount: '0',
-            idempotencyKey: key,
-            requestHash,
-            recordedByUserId: actor.userId,
-            canceledAt: null,
-            canceledByUserId: null,
-            cancelReason: null,
-          }),
-        );
-
-        const afterData = depositData(deposit);
-        await recordSettlementEvent(manager, {
-          partnerId,
-          entityType: PartnerSettlementEntityType.DEPOSIT,
-          entityId: deposit.id,
-          action: PartnerSettlementEventAction.DEPOSIT_RECORDED,
-          toStatus: deposit.status,
-          afterData,
-          reason: deposit.memo,
-          actorUserId: actor.userId,
-          ipAddress: actor.ipAddress,
-        });
-        await this.auditLogService.writeInTransaction(manager, {
-          actorUserId: actor.userId,
-          actionType: AuditActionType.RECORD_PARTNER_SETTLEMENT_DEPOSIT,
-          targetType: AuditTargetType.PARTNER_SETTLEMENT_DEPOSIT,
-          targetId: deposit.id,
-          beforeData: null,
-          afterData: { partnerId, ...afterData },
-          reason: deposit.memo,
-          ipAddress: actor.ipAddress,
-        });
-
-        if (dto.allocations?.length) {
-          await this.allocateInTransaction(
-            manager,
-            deposit,
-            dto.allocations,
-            actor,
-            now,
+      // 입금 번호가 겹치면 트랜잭션째 다시 (번호는 매번 새로 만든다)
+      const depositId = await retryOnSettlementNumberCollision(() =>
+        this.dataSource.transaction(async (manager) => {
+          const repository = manager.getRepository(
+            PartnerSettlementDepositEntity,
           );
-        }
-        return deposit.id;
-      });
+          const deposit = await repository.save(
+            repository.create({
+              depositNumber: buildSettlementNumber('PD', now),
+              partnerId,
+              method: dto.method,
+              source: PartnerSettlementDepositSource.MANUAL,
+              externalReference: null,
+              ...fields,
+              depositedAt,
+              memo,
+              status: PartnerSettlementDepositStatus.CONFIRMED,
+              allocatedKrwAmount: '0',
+              refundedKrwAmount: '0',
+              idempotencyKey: key,
+              requestHash,
+              recordedByUserId: actor.userId,
+              canceledAt: null,
+              canceledByUserId: null,
+              cancelReason: null,
+            }),
+          );
+
+          const afterData = depositData(deposit);
+          await recordSettlementEvent(manager, {
+            partnerId,
+            entityType: PartnerSettlementEntityType.DEPOSIT,
+            entityId: deposit.id,
+            action: PartnerSettlementEventAction.DEPOSIT_RECORDED,
+            toStatus: deposit.status,
+            afterData,
+            reason: deposit.memo,
+            actorUserId: actor.userId,
+            ipAddress: actor.ipAddress,
+          });
+          await this.auditLogService.writeInTransaction(manager, {
+            actorUserId: actor.userId,
+            actionType: AuditActionType.RECORD_PARTNER_SETTLEMENT_DEPOSIT,
+            targetType: AuditTargetType.PARTNER_SETTLEMENT_DEPOSIT,
+            targetId: deposit.id,
+            beforeData: null,
+            afterData: { partnerId, ...afterData },
+            reason: deposit.memo,
+            ipAddress: actor.ipAddress,
+          });
+
+          if (dto.allocations?.length) {
+            await this.allocateInTransaction(
+              manager,
+              deposit,
+              dto.allocations,
+              actor,
+              now,
+            );
+          }
+          return deposit.id;
+        }),
+      );
       return this.getDetail(partnerId, depositId);
     } catch (error) {
       const constraint = uniqueViolationConstraint(error);
@@ -545,7 +531,7 @@ export class PartnerSettlementDepositsService {
     return this.getDetail(partnerId, depositId);
   }
 
-  /** 실제 자금 반환 기록 — 미배분 금액 안에서만 (SYS_ADMIN) */
+  /** 실제 자금 반환 기록 — 미배분 금액 안에서만 (SYS_ADMIN). 건별 행 + 입금 합계 캐시 + 이력 */
   async recordRefund(
     actor: Actor,
     partnerId: string,
@@ -565,6 +551,20 @@ export class PartnerSettlementDepositsService {
       await manager
         .getRepository(PartnerSettlementDepositEntity)
         .update({ id: depositId }, { refundedKrwAmount: refunded });
+      const refundRepository = manager.getRepository(
+        PartnerSettlementRefundEntity,
+      );
+      await refundRepository.insert(
+        refundRepository.create({
+          depositId,
+          partnerId,
+          krwAmount: dto.krwAmount,
+          refundedAt: new Date(dto.refundedAt),
+          reference: dto.reference?.trim() || null,
+          reason,
+          recordedByUserId: actor.userId,
+        }),
+      );
 
       const before = { refundedKrwAmount: deposit.refundedKrwAmount };
       const after = {
@@ -598,7 +598,11 @@ export class PartnerSettlementDepositsService {
     return this.getDetail(partnerId, depositId);
   }
 
-  /** 증빙 파일 첨부 (이미지·PDF, 여러 개). 형식을 먼저 다 검사한 뒤 저장한다 */
+  /**
+   * 증빙 파일 첨부 (이미지·PDF, 여러 개, 비공개 저장). 형식을 먼저 다 검사한다.
+   * 입금 행을 잠근 채 개수 확인 → 파일 쓰기 → 행 저장을 한 트랜잭션에서 한다 — 동시에 올려도
+   * 입금당 상한을 넘지 않는다. 트랜잭션이 실패하면 이미 쓴 파일을 지워 고아 파일을 남기지 않는다.
+   */
   async attachFiles(
     actor: Actor,
     partnerId: string,
@@ -618,60 +622,99 @@ export class PartnerSettlementDepositsService {
     }
     this.evidenceStorage.validate(list);
 
-    const deposit = await this.depositRepository.findOne({
-      where: { id: depositId, partnerId },
-    });
-    if (!deposit) {
-      throw PartnerDomainException.settlementDepositNotFound();
-    }
-    if (deposit.status !== PartnerSettlementDepositStatus.CONFIRMED) {
-      throw PartnerDomainException.settlementDepositCanceled();
-    }
-    const fileRepository = this.dataSource.getRepository(
-      PartnerSettlementDepositFileEntity,
-    );
-    const existing = await fileRepository.count({ where: { depositId } });
-    if (existing + list.length > SETTLEMENT_EVIDENCE_MAX_FILES_PER_DEPOSIT) {
-      throw PartnerDomainException.settlementEvidenceInvalid(
-        `입금 하나에 증빙은 ${SETTLEMENT_EVIDENCE_MAX_FILES_PER_DEPOSIT}개까지예요.`,
-      );
-    }
-
-    // 파일 쓰기는 트랜잭션 밖 — 쓰고 나서 행을 한 번에 남긴다
     const stored: StoredSettlementEvidence[] = [];
-    for (const file of list) {
-      stored.push(await this.evidenceStorage.save(depositId, file));
-    }
-    await this.dataSource.transaction(async (manager) => {
-      const repository = manager.getRepository(
-        PartnerSettlementDepositFileEntity,
-      );
-      await repository.insert(
-        stored.map((file) =>
-          repository.create({
-            depositId,
-            ...file,
-            uploadedByUserId: actor.userId,
-          }),
-        ),
-      );
-      await recordSettlementEvent(manager, {
-        partnerId,
-        entityType: PartnerSettlementEntityType.DEPOSIT,
-        entityId: depositId,
-        action: PartnerSettlementEventAction.DEPOSIT_FILE_ATTACHED,
-        afterData: {
-          files: stored.map((file) => ({
-            originalName: file.originalName,
-            mimeType: file.mimeType,
-            sizeBytes: file.sizeBytes,
-          })),
-        },
-        actorUserId: actor.userId,
-        ipAddress: actor.ipAddress,
+    try {
+      await this.dataSource.transaction(async (manager) => {
+        const deposit = await this.lockDeposit(manager, partnerId, depositId);
+        if (deposit.status !== PartnerSettlementDepositStatus.CONFIRMED) {
+          throw PartnerDomainException.settlementDepositCanceled();
+        }
+        const repository = manager.getRepository(
+          PartnerSettlementDepositFileEntity,
+        );
+        const existing = await repository.count({ where: { depositId } });
+        if (
+          existing + list.length >
+          SETTLEMENT_EVIDENCE_MAX_FILES_PER_DEPOSIT
+        ) {
+          throw PartnerDomainException.settlementEvidenceInvalid(
+            `입금 하나에 증빙은 ${SETTLEMENT_EVIDENCE_MAX_FILES_PER_DEPOSIT}개까지예요.`,
+          );
+        }
+
+        // 로컬 디스크 쓰기 — 외부 호출이 아니라 잠금 안에서 해도 짧다
+        for (const file of list) {
+          stored.push(await this.evidenceStorage.save(depositId, file));
+        }
+        await repository.insert(
+          stored.map((file) =>
+            repository.create({
+              depositId,
+              ...file,
+              uploadedByUserId: actor.userId,
+            }),
+          ),
+        );
+        await recordSettlementEvent(manager, {
+          partnerId,
+          entityType: PartnerSettlementEntityType.DEPOSIT,
+          entityId: depositId,
+          action: PartnerSettlementEventAction.DEPOSIT_FILE_ATTACHED,
+          afterData: {
+            files: stored.map((file) => ({
+              originalName: file.originalName,
+              mimeType: file.mimeType,
+              sizeBytes: file.sizeBytes,
+            })),
+          },
+          actorUserId: actor.userId,
+          ipAddress: actor.ipAddress,
+        });
       });
-    });
+    } catch (error) {
+      await this.evidenceStorage.removeQuietly(
+        stored.map((file) => file.storageKey),
+      );
+      throw error;
+    }
     return this.getDetail(partnerId, depositId);
+  }
+
+  /** 증빙 파일 내려받기 (관리자 인증 API — 정적 공개 경로 없음) */
+  async openFile(
+    partnerId: string,
+    depositId: string,
+    fileId: string,
+  ): Promise<{
+    stream: ReadStream;
+    sizeBytes: number;
+    mimeType: string;
+    originalName: string;
+  }> {
+    const file = await this.dataSource
+      .getRepository(PartnerSettlementDepositFileEntity)
+      .createQueryBuilder('file')
+      .innerJoin(
+        PartnerSettlementDepositEntity,
+        'deposit',
+        'deposit.id = file.depositId',
+      )
+      .where('file.id = :fileId', { fileId })
+      .andWhere('file.depositId = :depositId', { depositId })
+      .andWhere('deposit.partnerId = :partnerId', { partnerId })
+      .getOne();
+    if (!file) {
+      throw PartnerDomainException.settlementEvidenceNotFound();
+    }
+    const opened = await this.evidenceStorage.open(file.storageKey);
+    if (!opened) {
+      throw PartnerDomainException.settlementEvidenceNotFound();
+    }
+    return {
+      ...opened,
+      mimeType: file.mimeType,
+      originalName: file.originalName,
+    };
   }
 
   /** 입금 잔액·정산서 잔액 안에서 배분하고 정산서를 다시 계산한다. 입금은 잠긴 상태여야 한다 */
@@ -951,20 +994,6 @@ export class PartnerSettlementDepositsService {
       throw PartnerDomainException.settlementDepositNotFound();
     }
     return deposit;
-  }
-
-  private async statementNumbersOf(
-    statementIds: string[],
-  ): Promise<Map<string, string>> {
-    if (statementIds.length === 0) {
-      return new Map();
-    }
-    const rows: Array<{ id: string; statement_number: string }> =
-      await this.dataSource.query(
-        `SELECT id, statement_number FROM partner_settlement_statements WHERE id = ANY($1::uuid[])`,
-        [[...new Set(statementIds)]],
-      );
-    return new Map(rows.map((row) => [row.id, row.statement_number]));
   }
 
   private async requirePartner(partnerId: string): Promise<void> {

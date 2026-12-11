@@ -54,6 +54,7 @@ import { PartnerSettlementStatementEntity } from '../modules/partners/infrastruc
 import { PartnerSettlementStatementItemEntity } from '../modules/partners/infrastructure/entities/partner-settlement-statement-item.entity';
 import { PartnerSettlementDepositEntity } from '../modules/partners/infrastructure/entities/partner-settlement-deposit.entity';
 import { PartnerSettlementDepositFileEntity } from '../modules/partners/infrastructure/entities/partner-settlement-deposit-file.entity';
+import { PartnerSettlementRefundEntity } from '../modules/partners/infrastructure/entities/partner-settlement-refund.entity';
 import { PartnerSettlementAllocationEntity } from '../modules/partners/infrastructure/entities/partner-settlement-allocation.entity';
 import { PartnerSettlementEventEntity } from '../modules/partners/infrastructure/entities/partner-settlement-event.entity';
 import { PartnerFeePolicyEntity } from '../modules/partners/infrastructure/entities/partner-fee-policy.entity';
@@ -123,6 +124,7 @@ export const TYPEORM_ENTITIES = [
   PartnerSettlementStatementItemEntity,
   PartnerSettlementDepositEntity,
   PartnerSettlementDepositFileEntity,
+  PartnerSettlementRefundEntity,
   PartnerSettlementAllocationEntity,
   PartnerSettlementEventEntity,
   PartnerCoinWalletEntity,
