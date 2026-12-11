@@ -354,6 +354,7 @@ export class PartnerLinkSessionsService {
       await this.verifyPairingCode(session, input.pairingCode ?? undefined, true);
     }
     await this.completeConsent(session, userId, linkState);
+    await this.markApprovalNotificationRead(userId, session.id);
     return { sessionId: session.id, status: 'CONSENTED' };
   }
 
@@ -379,7 +380,20 @@ export class PartnerLinkSessionsService {
       code: null,
       returnOrigin: session.returnOrigin,
     });
+    await this.markApprovalNotificationRead(userId, session.id);
     return { sessionId: session.id, status: 'REJECTED' };
+  }
+
+  /** 승인·거절을 마쳤으면 연결 승인 요청 알림은 확인한 것으로 본다. */
+  private async markApprovalNotificationRead(
+    userId: string,
+    sessionId: string,
+  ): Promise<void> {
+    await this.notificationService.markReadByReference(
+      userId,
+      NotificationReferenceType.PARTNER_LINK_SESSION,
+      sessionId,
+    );
   }
 
   async exchange(

@@ -2770,6 +2770,18 @@ export class TradeService {
         metadata: input.metadata ?? null,
       }),
     );
+    // 당사자가 거래를 직접 진행했으면, 그 거래를 가리키는 본인 알림은 확인한 것으로 본다.
+    const isParticipantAction =
+      input.actorType === TradeEventActorType.BUYER ||
+      input.actorType === TradeEventActorType.SELLER;
+    if (isParticipantAction && input.actorUserId) {
+      await this.notificationService.markReadByReferenceInTransaction(
+        manager,
+        input.actorUserId,
+        NotificationReferenceType.TRADE,
+        input.trade.id,
+      );
+    }
   }
 
   private async loadEvents(tradeId: string): Promise<TradeEventEntity[]> {

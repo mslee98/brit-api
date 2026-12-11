@@ -15,6 +15,7 @@ import { TradeService } from '../trades/trade.service';
 import { TradeStatus } from '../trades/domain/enums/trade-status.enum';
 import { TradeEntity } from '../trades/infrastructure/entities/trade.entity';
 import { UserService } from '../users/user.service';
+import { NotificationReferenceType } from '../notifications/domain/enums/notification-reference-type.enum';
 import { NotificationService } from '../notifications/notification.service';
 import { OrderRealtimePublisher } from '../orders/realtime/order-realtime.publisher';
 import { MatchingAttemptResult } from './domain/enums/matching-attempt-result.enum';
@@ -132,6 +133,7 @@ function seedBuy(
 
 describe('MatchingService (Browse+Select)', () => {
   let matchingService: MatchingService;
+  let notificationService: { markReadByReferenceInTransaction: jest.Mock };
   let reservationService: TradeRequestReservationService;
   let store: MatchStore;
 
@@ -214,6 +216,7 @@ describe('MatchingService (Browse+Select)', () => {
           provide: NotificationService,
           useValue: {
             enqueueTradePushInTransaction: jest.fn(async () => undefined),
+            markReadByReferenceInTransaction: jest.fn().mockResolvedValue(0),
           },
         },
         {
@@ -550,6 +553,7 @@ describe('MatchingService (Browse+Select)', () => {
     }).compile();
 
     matchingService = module.get(MatchingService);
+    notificationService = module.get(NotificationService);
     reservationService = module.get(TradeRequestReservationService);
   });
 
@@ -926,6 +930,34 @@ describe('MatchingService (Browse+Select)', () => {
     expect(store.sellOrders.get('sell-rej')!.reservedCoinAmount).toBe('0');
     expect(store.buyOrders.get('buy-rej')!.status).toBe(BuyOrderStatus.MATCHING);
     expect(store.trades.size).toBe(0);
+  });
+
+  it('acceptTradeRequest·rejectTradeRequest는 판매자의 요청 알림을 읽음으로 바꾼다', async () => {
+    const acceptedId = await applyExact('buy-read-a', 'sell-read-a', 'idem-read-a');
+    await matchingService.acceptTradeRequest('seller', acceptedId);
+    expect(
+      notificationService.markReadByReferenceInTransaction,
+    ).toHaveBeenCalledWith(
+      expect.anything(),
+      'seller',
+      NotificationReferenceType.TRADE_REQUEST,
+      acceptedId,
+    );
+
+    const rejectedId = await applyExact('buy-read-r', 'sell-read-r', 'idem-read-r');
+    await matchingService.rejectTradeRequest(
+      'seller',
+      rejectedId,
+      TradeRequestRejectionReason.NOT_AVAILABLE_NOW,
+    );
+    expect(
+      notificationService.markReadByReferenceInTransaction,
+    ).toHaveBeenCalledWith(
+      expect.anything(),
+      'seller',
+      NotificationReferenceType.TRADE_REQUEST,
+      rejectedId,
+    );
   });
 
   it('cancelTradeRequest releases reservation and Buy MATCHING', async () => {

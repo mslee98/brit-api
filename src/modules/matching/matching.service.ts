@@ -505,6 +505,14 @@ export class MatchingService {
         buyOrderId: buyOrder.id,
       });
 
+      // 판매자가 요청을 처리했으니 그 요청 알림은 확인한 것으로 본다.
+      await this.notificationService.markReadByReferenceInTransaction(
+        manager,
+        sellerUserId,
+        NotificationReferenceType.TRADE_REQUEST,
+        request.id,
+      );
+
       return {
         tradeRequestId: request.id,
         tradeId: trade.id,
@@ -568,6 +576,13 @@ export class MatchingService {
         ),
         buyOrderId: request.buyOrderId,
       });
+
+      await this.notificationService.markReadByReferenceInTransaction(
+        manager,
+        sellerUserId,
+        NotificationReferenceType.TRADE_REQUEST,
+        request.id,
+      );
 
       const buyer = await this.loadBuyerSummary(request.buyerUserId, manager);
       return TradeRequestResponseDto.from(request, null, buyer);

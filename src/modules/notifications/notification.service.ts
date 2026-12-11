@@ -758,6 +758,43 @@ export class NotificationService {
     await this.recipientRepository.save(unread);
   }
 
+  /**
+   * 같은 대상(referenceType·referenceId)을 가리키는 내 알림을 읽음으로 바꾼다.
+   * 사용자가 그 일을 처리했거나 그 화면을 봤을 때 쓴다. 알림 읽음만 바꾸고 업무 상태는 건드리지 않는다.
+   */
+  async markReadByReference(
+    recipientUserId: string,
+    referenceType: NotificationReferenceType,
+    referenceId: string,
+  ): Promise<number> {
+    return this.markReadByReferenceInTransaction(
+      this.recipientRepository.manager,
+      recipientUserId,
+      referenceType,
+      referenceId,
+    );
+  }
+
+  async markReadByReferenceInTransaction(
+    manager: EntityManager,
+    recipientUserId: string,
+    referenceType: NotificationReferenceType,
+    referenceId: string,
+  ): Promise<number> {
+    const result = await manager
+      .createQueryBuilder()
+      .update(NotificationRecipientEntity)
+      .set({ isRead: true, readAt: () => 'now()' })
+      .where('recipient_user_id = :recipientUserId', { recipientUserId })
+      .andWhere('is_read = false')
+      .andWhere(
+        'notification_event_id IN (SELECT e.id FROM notification_events e WHERE e.reference_type = :referenceType AND e.reference_id = :referenceId)',
+        { referenceType, referenceId },
+      )
+      .execute();
+    return result.affected ?? 0;
+  }
+
   async archive(
     recipientUserId: string,
     recipientNotificationId: string,

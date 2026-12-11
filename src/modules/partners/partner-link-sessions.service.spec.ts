@@ -168,7 +168,10 @@ describe('PartnerLinkSessionsService', () => {
         },
         {
           provide: NotificationService,
-          useValue: { createInAppEvent: jest.fn().mockResolvedValue(undefined) },
+          useValue: {
+            createInAppEvent: jest.fn().mockResolvedValue(undefined),
+            markReadByReference: jest.fn().mockResolvedValue(0),
+          },
         },
       ],
     }).compile();

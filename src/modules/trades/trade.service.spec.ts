@@ -7,6 +7,7 @@ import { DataSource, EntityManager } from 'typeorm';
 import { AuditLogEntity } from '../admins/infrastructure/entities/audit-log.entity';
 import { BanksService } from '../banks/banks.service';
 import { CoinService } from '../coins/coin.service';
+import { NotificationReferenceType } from '../notifications/domain/enums/notification-reference-type.enum';
 import { NotificationService } from '../notifications/notification.service';
 import { CoinLedgerEntryType } from '../coins/domain/enums/coin-ledger-entry-type.enum';
 import { CoinLotStatus } from '../coins/domain/enums/coin-lot-status.enum';
@@ -603,6 +604,7 @@ describe('P0-6 TradeService', () => {
   let store: Store;
   let service: TradeService;
   let coinService: CoinService;
+  let notificationService: { markReadByReferenceInTransaction: jest.Mock };
 
   beforeEach(async () => {
     store = createStore();
@@ -803,6 +805,7 @@ describe('P0-6 TradeService', () => {
           provide: NotificationService,
           useValue: {
             enqueueTradePushInTransaction: jest.fn(async () => undefined),
+            markReadByReferenceInTransaction: jest.fn().mockResolvedValue(0),
           },
         },
         {
@@ -930,6 +933,7 @@ describe('P0-6 TradeService', () => {
 
     service = module.get(TradeService);
     coinService = module.get(CoinService);
+    notificationService = module.get(NotificationService);
   });
 
   it('정상: report → confirm → COMPLETED 및 잔액 이전', async () => {
@@ -970,6 +974,25 @@ describe('P0-6 TradeService', () => {
     );
     expect(buyerLot?.sourceType).toBe(CoinSourceType.P2P_PURCHASE);
     expect(buyerLot?.isSellable).toBe(true);
+  });
+
+  it('당사자가 거래를 진행하면 그 거래를 가리키는 본인 알림을 읽음으로 바꾼다', async () => {
+    await service.reportPayment(BUYER_ID, TRADE_ID);
+    await service.confirmPayment(SELLER_ID, TRADE_ID);
+
+    const calls = notificationService.markReadByReferenceInTransaction.mock.calls.map(
+      (call: unknown[]) => call.slice(1),
+    );
+    expect(calls).toContainEqual([
+      BUYER_ID,
+      NotificationReferenceType.TRADE,
+      TRADE_ID,
+    ]);
+    expect(calls).toContainEqual([
+      SELLER_ID,
+      NotificationReferenceType.TRADE,
+      TRADE_ID,
+    ]);
   });
 
   it('관리자 거래 상세: 계좌 스냅샷은 전체 번호와 마스킹 번호를 함께 준다', async () => {
