@@ -48,8 +48,13 @@ export class PartnerSettlementStatementEntity {
   @Column({ type: 'timestamptz', name: 'period_end' })
   periodEnd!: Date;
 
+  /** 실제 입금 기한 — 늦게 발행했으면 유예를 보장하려 원래 기한보다 뒤일 수 있다 */
   @Column({ type: 'timestamptz', name: 'due_at' })
   dueAt!: Date;
+
+  /** 원래 입금 기한 = 기간 끝 + 정책 입금 기한 일수 */
+  @Column({ type: 'timestamptz', name: 'original_due_at' })
+  originalDueAt!: Date;
 
   @Column({ type: 'varchar', length: 20, name: 'generation_type' })
   generationType!: PartnerSettlementGenerationType;

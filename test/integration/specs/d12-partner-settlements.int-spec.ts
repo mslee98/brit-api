@@ -1,6 +1,7 @@
 /**
- * D12 (AD-7 B): 업체 정산 — 정산서 생성·이월·중복 방지, 입금 배분·부분/일괄/초과 입금,
- * 취소·무효·재정산, 송금 중복 방지·멱등, 정산 정책 이관, 받을 돈 집계를 실제 Postgres로 검증한다.
+ * D12 (AD-7 B): 업체 정산 — 정산서 생성·누락 기간 복구·최초 정산·이월·중복 방지·지연 발행 유예,
+ * 입금 배분·부분/일괄/초과 입금, 취소·무효·재정산, 송금 중복 방지·멱등(request_hash),
+ * 정산 정책 이관, 받을 돈 집계를 실제 Postgres로 검증한다.
  */
 import { DataSource } from 'typeorm';
 
@@ -27,6 +28,7 @@ import {
   createSettlementServices,
   seedAccrualAt,
   seedFeePolicy,
+  startSettlementAt,
   usdtDeposit,
 } from '../setup/settlement-int';
 import { PartnerFeeTarget } from '../../../src/modules/partners/domain/enums/partner-fee-target.enum';
@@ -35,12 +37,17 @@ import { PartnerFeeTarget } from '../../../src/modules/partners/domain/enums/par
 const NOW = new Date('2026-12-11T01:00:00.000Z');
 const PERIOD_START = '2026-12-09T15:00:00.000Z';
 const PERIOD_END = '2026-12-10T15:00:00.000Z';
+/** 정산 적용 시각 — 시드 수수료보다 앞이라 최초 정산이 생기지 않는다 */
+const SETTLEMENT_START = '2026-12-01T00:00:00.000Z';
+/** 기간 끝에서 10시간 뒤 발행 → 늦은 발행이라 기한 = 발행 + 3일 */
+const LATE_DUE_AT = '2026-12-14T01:00:00.000Z';
+const ORIGINAL_DUE_AT = '2026-12-13T15:00:00.000Z';
 
 type Seeded = {
   ds: DataSource;
   shop: RedeemFixture;
   actor: { userId: string; ipAddress: null };
-  /** A 이월(12-08) · B·C 당기(12-10) · D 기간 뒤(12-11) */
+  /** A·B·C 마감 기간(12-10 KST) · D 기간 뒤(12-11) */
   exchanges: { a: string; b: string; c: string; d: string };
 };
 
@@ -48,11 +55,12 @@ async function seedShop(): Promise<Seeded> {
   const ds = await resetIntegrationDb();
   const shop = await seedRedeemFixture(ds);
   const policy = await seedFeePolicy(ds, shop);
+  await startSettlementAt(ds, shop.partner.id, SETTLEMENT_START);
   const a = await seedAccrualAt(
     ds,
     shop,
     policy,
-    '2026-12-08T03:00:00.000Z',
+    '2026-12-10T01:00:00.000Z',
     '1000',
   );
   const b = await seedAccrualAt(
@@ -93,33 +101,35 @@ describe('D12 업체 정산 (실제 SQL)', () => {
     await destroySharedIntegrationDataSource();
   });
 
-  it('일 정산: 마감 기간은 당기, 그 전 미귀속은 이월, 기간 뒤는 남긴다 · 재실행은 만들지 않는다', async () => {
+  it('일 정산: 마감 기간은 당기, 기간 뒤는 남긴다 · 늦은 발행은 기한을 미룬다 · 재실행은 만들지 않는다', async () => {
     const { ds, shop, exchanges } = await seedShop();
     const { statements } = createSettlementServices(ds);
 
-    const created = await statements.generateScheduled(shop.partner.id, NOW);
+    const [created, ...rest] = await statements.generateScheduled(
+      shop.partner.id,
+      NOW,
+    );
+    expect(rest).toEqual([]);
     expect(created).toMatchObject({
       periodStart: new Date(PERIOD_START),
       periodEnd: new Date(PERIOD_END),
-      currentCount: 2,
-      currentAmount: '5000',
-      carriedCount: 1,
-      carriedAmount: '1000',
+      generationType: 'SCHEDULED',
+      currentCount: 3,
+      currentAmount: '6000',
+      carriedCount: 0,
+      carriedAmount: '0',
       totalAmount: '6000',
       status: PartnerSettlementStatementStatus.ISSUED,
     });
-    // 입금 기한 = 기간 끝 + 3일
-    expect(created?.dueAt.toISOString()).toBe('2026-12-13T15:00:00.000Z');
+    // 원래 기한 = 기간 끝 + 3일. 10시간 늦게 발행했으니 실제 기한은 발행 + 3일
+    expect(created.originalDueAt.toISOString()).toBe(ORIGINAL_DUE_AT);
+    expect(created.dueAt.toISOString()).toBe(LATE_DUE_AT);
 
-    const detail = await statements.getDetail(
-      shop.partner.id,
-      created!.id,
-      NOW,
-    );
+    const detail = await statements.getDetail(shop.partner.id, created.id, NOW);
     expect(
       detail.items.map((item) => [item.partnerExchangeId, item.isCarriedOver]),
     ).toEqual([
-      [exchanges.a, true],
+      [exchanges.a, false],
       [exchanges.b, false],
       [exchanges.c, false],
     ]);
@@ -128,7 +138,9 @@ describe('D12 업체 정산 (실제 SQL)', () => {
     ]);
 
     // 같은 기간 재실행 — 새로 만들지 않는다
-    expect(await statements.generateScheduled(shop.partner.id, NOW)).toBeNull();
+    expect(await statements.generateScheduled(shop.partner.id, NOW)).toEqual(
+      [],
+    );
     // 정산서 전 수수료(D)는 그대로 ACCRUED
     expect(await accrualStatuses(ds, [exchanges.d])).toEqual(['ACCRUED']);
   });
@@ -145,7 +157,7 @@ describe('D12 업체 정산 (실제 SQL)', () => {
         statements.generateScheduled(shop.partner.id, NOW),
       ),
     );
-    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(results.flat()).toHaveLength(1);
 
     const [{ statements: count, items }]: Array<{
       statements: number;
@@ -161,7 +173,7 @@ describe('D12 업체 정산 (실제 SQL)', () => {
   it('정산 정책을 바꿔도 이미 만든 정산서의 snapshot·기한은 그대로', async () => {
     const { ds, shop, actor } = await seedShop();
     const { statements, policies } = createSettlementServices(ds);
-    const created = await statements.generateScheduled(shop.partner.id, NOW);
+    const [created] = await statements.generateScheduled(shop.partner.id, NOW);
 
     const changed = await policies.change(
       actor.userId,
@@ -184,12 +196,13 @@ describe('D12 업체 정산 (실제 SQL)', () => {
 
     const reloaded = await ds
       .getRepository(PartnerSettlementStatementEntity)
-      .findOneByOrFail({ id: created!.id });
+      .findOneByOrFail({ id: created.id });
     expect(reloaded.policySnapshot).toMatchObject({
       cycle: PartnerSettlementCycle.DAILY,
       paymentDueDays: 3,
     });
-    expect(reloaded.dueAt.toISOString()).toBe('2026-12-13T15:00:00.000Z');
+    expect(reloaded.dueAt.toISOString()).toBe(LATE_DUE_AT);
+    expect(reloaded.originalDueAt.toISOString()).toBe(ORIGINAL_DUE_AT);
 
     // 주기별 필수 값이 없으면 거부
     await expect(
@@ -210,7 +223,7 @@ describe('D12 업체 정산 (실제 SQL)', () => {
   it('부분 입금 → 잔액 유지 · 일괄 입금 · 전액이면 정산 완료 · 초과분은 미배분으로 남는다', async () => {
     const { ds, shop, actor, exchanges } = await seedShop();
     const { statements, deposits } = createSettlementServices(ds);
-    const s1 = (await statements.generateScheduled(shop.partner.id, NOW))!;
+    const s1 = (await statements.generateScheduled(shop.partner.id, NOW))[0];
     // 수동: 마지막 정산서 끝 ~ 지금 (D 4000)
     const s2 = await statements.createManual(
       actor.userId,
@@ -322,7 +335,7 @@ describe('D12 업체 정산 (실제 SQL)', () => {
   it('배분 취소·입금 확인 취소: 정산서와 수수료 상태가 되돌아가고 기록은 남는다', async () => {
     const { ds, shop, actor, exchanges } = await seedShop();
     const { statements, deposits } = createSettlementServices(ds);
-    const s1 = (await statements.generateScheduled(shop.partner.id, NOW))!;
+    const s1 = (await statements.generateScheduled(shop.partner.id, NOW))[0];
 
     const deposit = await deposits.record(
       actor,
@@ -397,7 +410,7 @@ describe('D12 업체 정산 (실제 SQL)', () => {
   it('무효: 배분이 있으면 거부 → 배분 취소 후 무효 → 풀린 수수료는 다음 정산서에 이월', async () => {
     const { ds, shop, actor, exchanges } = await seedShop();
     const { statements, deposits } = createSettlementServices(ds);
-    const s1 = (await statements.generateScheduled(shop.partner.id, NOW))!;
+    const s1 = (await statements.generateScheduled(shop.partner.id, NOW))[0];
     const deposit = await deposits.record(
       actor,
       shop.partner.id,
@@ -458,7 +471,9 @@ describe('D12 업체 정산 (실제 SQL)', () => {
     ).rejects.toMatchObject(codeOf('PARTNER_SETTLEMENT_STATEMENT_VOIDED'));
 
     // 스케줄러는 무효로 만든 기간을 다시 만들지 않는다
-    expect(await statements.generateScheduled(shop.partner.id, NOW)).toBeNull();
+    expect(await statements.generateScheduled(shop.partner.id, NOW)).toEqual(
+      [],
+    );
     // 관리자는 같은 기간을 수동으로 다시 묶을 수 있고, A·B·C가 다시 들어간다
     const again = await statements.createManual(
       actor.userId,
@@ -497,6 +512,7 @@ describe('D12 업체 정산 (실제 SQL)', () => {
     const ds = await resetIntegrationDb();
     const shop = await seedRedeemFixture(ds);
     const policy = await seedFeePolicy(ds, shop);
+    await startSettlementAt(ds, shop.partner.id, SETTLEMENT_START);
     const zero = await seedAccrualAt(
       ds,
       shop,
@@ -506,10 +522,10 @@ describe('D12 업체 정산 (실제 SQL)', () => {
     );
     const { statements } = createSettlementServices(ds);
 
-    const statement = (await statements.generateScheduled(
+    const [statement] = await statements.generateScheduled(
       shop.partner.id,
       NOW,
-    ))!;
+    );
     expect(
       PartnerSettlementStatementResponseDto.from(statement, NOW),
     ).toMatchObject({
@@ -525,7 +541,7 @@ describe('D12 업체 정산 (실제 SQL)', () => {
   it('무효로 풀린 수수료는 다음 기간 정산서에 이월로 들어간다', async () => {
     const { ds, shop, actor } = await seedShop();
     const { statements } = createSettlementServices(ds);
-    const s1 = (await statements.generateScheduled(shop.partner.id, NOW))!;
+    const s1 = (await statements.generateScheduled(shop.partner.id, NOW))[0];
     await statements.voidStatement(
       actor.userId,
       shop.partner.id,
@@ -539,10 +555,10 @@ describe('D12 업체 정산 (실제 SQL)', () => {
     );
     // 다음 날 마감 — 12-11 하루(D)는 당기, 풀린 A·B·C는 이월
     const tomorrow = new Date('2026-12-12T01:00:00.000Z');
-    const next = (await statements.generateScheduled(
+    const [next] = await statements.generateScheduled(
       shop.partner.id,
       tomorrow,
-    ))!;
+    );
     expect(next).toMatchObject({
       currentCount: 1,
       currentAmount: '4000',
@@ -639,6 +655,168 @@ describe('D12 업체 정산 (실제 SQL)', () => {
       NOW,
     );
     expect(corrected.krwAmount).toBe('1450');
+  });
+
+  it('스케줄러가 멈췄던 기간은 이월이 아니라 기간마다 순서대로 만든다 · 재실행은 만들지 않는다', async () => {
+    const ds = await resetIntegrationDb();
+    const shop = await seedRedeemFixture(ds);
+    const policy = await seedFeePolicy(ds, shop);
+    await startSettlementAt(ds, shop.partner.id, SETTLEMENT_START);
+    // 12-08·12-09·12-10(KST) 하루씩, 그 사이 스케줄러는 한 번도 돌지 않았다
+    await seedAccrualAt(ds, shop, policy, '2026-12-08T03:00:00.000Z', '1000');
+    await seedAccrualAt(ds, shop, policy, '2026-12-09T03:00:00.000Z', '2000');
+    await seedAccrualAt(ds, shop, policy, '2026-12-10T03:00:00.000Z', '3000');
+    const { statements } = createSettlementServices(ds);
+
+    const created = await statements.generateScheduled(shop.partner.id, NOW);
+    expect(
+      created.map((statement) => ({
+        periodStart: statement.periodStart.toISOString(),
+        periodEnd: statement.periodEnd.toISOString(),
+        generationType: statement.generationType,
+        totalAmount: statement.totalAmount,
+        carriedCount: statement.carriedCount,
+      })),
+    ).toEqual([
+      {
+        periodStart: '2026-12-07T15:00:00.000Z',
+        periodEnd: '2026-12-08T15:00:00.000Z',
+        generationType: 'SCHEDULED',
+        totalAmount: '1000',
+        carriedCount: 0,
+      },
+      {
+        periodStart: '2026-12-08T15:00:00.000Z',
+        periodEnd: '2026-12-09T15:00:00.000Z',
+        generationType: 'SCHEDULED',
+        totalAmount: '2000',
+        carriedCount: 0,
+      },
+      {
+        periodStart: PERIOD_START,
+        periodEnd: PERIOD_END,
+        generationType: 'SCHEDULED',
+        totalAmount: '3000',
+        carriedCount: 0,
+      },
+    ]);
+    // 지난 기간 정산서도 업체가 이미 지난 기한을 받지 않는다
+    for (const statement of created) {
+      expect(
+        PartnerSettlementStatementResponseDto.from(statement, NOW).isOverdue,
+      ).toBe(false);
+    }
+    expect(created[0].originalDueAt.toISOString()).toBe(
+      '2026-12-11T15:00:00.000Z',
+    );
+    expect(created[0].dueAt.toISOString()).toBe(LATE_DUE_AT);
+
+    expect(await statements.generateScheduled(shop.partner.id, NOW)).toEqual(
+      [],
+    );
+  });
+
+  it('정산 적용 전 미정산 수수료는 최초 정산 한 장으로 따로 묶고, 그 뒤는 정기 정산', async () => {
+    const ds = await resetIntegrationDb();
+    const shop = await seedRedeemFixture(ds);
+    const policy = await seedFeePolicy(ds, shop);
+    // 12-09 14:00 KST에 정산 적용 → 최초 정산은 직전 경계(12-09 0시 KST)까지
+    await startSettlementAt(ds, shop.partner.id, '2026-12-09T05:00:00.000Z');
+    const old1 = await seedAccrualAt(
+      ds,
+      shop,
+      policy,
+      '2026-11-20T03:00:00.000Z',
+      '500',
+    );
+    await seedAccrualAt(ds, shop, policy, '2026-12-08T03:00:00.000Z', '1000');
+    await seedAccrualAt(ds, shop, policy, '2026-12-10T03:00:00.000Z', '3000');
+    const { statements } = createSettlementServices(ds);
+
+    const [initial, regular, ...rest] = await statements.generateScheduled(
+      shop.partner.id,
+      NOW,
+    );
+    expect(rest).toEqual([]);
+    expect(initial).toMatchObject({
+      generationType: 'INITIAL',
+      periodStart: new Date('2026-11-20T03:00:00.000Z'),
+      periodEnd: new Date('2026-12-08T15:00:00.000Z'),
+      currentCount: 2,
+      carriedCount: 0,
+      totalAmount: '1500',
+    });
+    // 12-09(KST)은 수수료가 없어 건너뛰고 12-10 정기 정산
+    expect(regular).toMatchObject({
+      generationType: 'SCHEDULED',
+      periodStart: new Date(PERIOD_START),
+      periodEnd: new Date(PERIOD_END),
+      currentCount: 1,
+      carriedCount: 0,
+      totalAmount: '3000',
+    });
+    const detail = await statements.getDetail(shop.partner.id, initial.id, NOW);
+    expect(detail.items[0].partnerExchangeId).toBe(old1.id);
+  });
+
+  it('같은 Idempotency-Key로 내용이 다르면 409 · 같은 내용이면 처음 결과 · 다른 업체면 409', async () => {
+    const { ds, shop, actor } = await seedShop();
+    const { deposits } = createSettlementServices(ds);
+
+    const first = await deposits.record(
+      actor,
+      shop.partner.id,
+      usdtDeposit({ assetAmount: '100' }),
+      'key-idem',
+      NOW,
+    );
+    // 같은 키 · 같은 내용(TXID 0x 표기만 다름) → 처음 결과
+    const replay = await deposits.record(
+      actor,
+      shop.partner.id,
+      usdtDeposit({ assetAmount: '100', txHash: `0x${'A'.repeat(64)}` }),
+      'key-idem',
+      NOW,
+    );
+    expect(replay.id).toBe(first.id);
+
+    // 같은 키 · 다른 수량 → 충돌 (처음 입금을 돌려주지 않는다)
+    await expect(
+      deposits.record(
+        actor,
+        shop.partner.id,
+        usdtDeposit({ assetAmount: '150' }),
+        'key-idem',
+        NOW,
+      ),
+    ).rejects.toMatchObject(codeOf('IDEMPOTENCY_KEY_CONFLICT'));
+    // 같은 키 · 다른 TXID → 충돌
+    await expect(
+      deposits.record(
+        actor,
+        shop.partner.id,
+        usdtDeposit({ assetAmount: '100', txHash: 'c'.repeat(64) }),
+        'key-idem',
+        NOW,
+      ),
+    ).rejects.toMatchObject(codeOf('IDEMPOTENCY_KEY_CONFLICT'));
+
+    // 다른 업체가 같은 키 → 충돌
+    const other = await seedRedeemFixture(ds);
+    await expect(
+      deposits.record(
+        actor,
+        other.partner.id,
+        usdtDeposit({ assetAmount: '100' }),
+        'key-idem',
+        NOW,
+      ),
+    ).rejects.toMatchObject(codeOf('IDEMPOTENCY_KEY_CONFLICT'));
+
+    const [{ count }]: Array<{ count: number }> = await ds.query(
+      `SELECT COUNT(*)::int AS count FROM partner_settlement_deposits`,
+    );
+    expect(count).toBe(1);
   });
 
   it('이관: 정산 값이 하나면 그 값, 갈리면 확인 필요, 정책이 없으면 일 정산', async () => {
@@ -760,7 +938,7 @@ describe('D12 업체 정산 (실제 SQL)', () => {
   it('받을 돈: 정산서 전 · 이번 정산금 · 기존 미납금 · 연체를 나눠 센다', async () => {
     const { ds, shop, actor } = await seedShop();
     const { statements, deposits } = createSettlementServices(ds);
-    const s1 = (await statements.generateScheduled(shop.partner.id, NOW))!; // 6000
+    const s1 = (await statements.generateScheduled(shop.partner.id, NOW))[0]; // 6000
     await deposits.record(
       actor,
       shop.partner.id,
@@ -785,13 +963,13 @@ describe('D12 업체 정산 (실제 SQL)', () => {
         priorDue: '4000',
         totalDue: '8000',
         overdueAmount: '0',
-        earliestDueAt: '2026-12-13T15:00:00.000Z',
+        earliestDueAt: LATE_DUE_AT,
       }),
     ]);
 
-    // S1 기한(12-13 15:00Z)이 지나면 그 잔액만 연체
+    // S1 기한(12-14 01:00Z)이 지나면 그 잔액만 연체 (S2는 12-15 01:00Z)
     const afterDue = await dashboard.getReceivables(
-      new Date('2026-12-14T00:00:00.000Z'),
+      new Date('2026-12-14T02:00:00.000Z'),
     );
     expect(afterDue.total).toMatchObject({
       totalDue: '8000',

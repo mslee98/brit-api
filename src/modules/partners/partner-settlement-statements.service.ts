@@ -7,7 +7,10 @@ import { AuditLogService } from '../admins/audit-log.service';
 import { AuditActionType } from '../admins/domain/enums/audit-action-type.enum';
 import { AuditTargetType } from '../admins/domain/enums/audit-target-type.enum';
 import { addAmount } from '../coins/utils/coin-amount.util';
-import { SETTLEMENT_ITEM_RELEASE_STATEMENT_VOIDED } from './domain/constants/partner-settlement.constants';
+import {
+  PARTNER_SETTLEMENT_RECOVERY_MAX_PERIODS,
+  SETTLEMENT_ITEM_RELEASE_STATEMENT_VOIDED,
+} from './domain/constants/partner-settlement.constants';
 import { PartnerExchangeType } from './domain/enums/partner-exchange-type.enum';
 import { PartnerFeeAccrualStatus } from './domain/enums/partner-fee-accrual-status.enum';
 import { PartnerSettlementAllocationStatus } from './domain/enums/partner-settlement-allocation-status.enum';
@@ -15,6 +18,7 @@ import {
   PartnerSettlementEntityType,
   PartnerSettlementEventAction,
 } from './domain/enums/partner-settlement-event.enum';
+import { PartnerSettlementCycle } from './domain/enums/partner-settlement-cycle.enum';
 import { PartnerSettlementGenerationType } from './domain/enums/partner-settlement-generation-type.enum';
 import { PartnerSettlementStatementStatus } from './domain/enums/partner-settlement-statement-status.enum';
 import {
@@ -38,8 +42,9 @@ import { PartnerSettlementStatementEntity } from './infrastructure/entities/part
 import { PartnerEntity } from './infrastructure/entities/partner.entity';
 import { ensureCurrentSettlementPolicy } from './partner-settlement-policies.service';
 import {
+  closedPeriodsAfter,
   latestClosedPeriod,
-  settlementDueAt,
+  settlementDueDates,
   type SettlementPeriod,
 } from './utils/settlement-period.util';
 import {
@@ -55,13 +60,21 @@ type BillableAccrualRow = {
   accrued_at: Date;
 };
 
-/** 정산서 만들기 요청 — 스케줄러는 마감된 기간, 관리자는 기간 끝만 준다 */
+/**
+ * 정산서 만들기 요청 — 스케줄러는 마감된 기간, 관리자는 기간 끝만 준다.
+ * 최초 정산(INITIAL)은 정산 적용 시각 직전 경계까지의 미정산 수수료를 따로 묶는다.
+ */
 type GenerateRequest =
   | {
       type: PartnerSettlementGenerationType.SCHEDULED;
       period: SettlementPeriod;
     }
-  | { type: PartnerSettlementGenerationType.MANUAL; periodEnd: Date };
+  | {
+      type:
+        | PartnerSettlementGenerationType.MANUAL
+        | PartnerSettlementGenerationType.INITIAL;
+      periodEnd: Date;
+    };
 
 function policySnapshot(
   policy: PartnerSettlementPolicyEntity,
@@ -94,7 +107,9 @@ function statementStatusFor(
 /**
  * 정산서 (AD-7 B).
  * - 기간 집계: 기간 끝 이전에 발생한 확정 수수료 중 유효한 정산서에 귀속되지 않은 것 전부.
- *   기간 시작 이후는 당기, 그 전(늦게 완료·무효로 풀린 건)은 이월.
+ *   기간 시작 이후는 당기, 그 전(무효로 풀린 건·기간 마감 뒤 늦게 기록된 건)은 이월.
+ * - 스케줄러가 멈췄던 기간은 이월로 넘기지 않고 오래된 기간부터 순서대로 만든다 (누락 정산 복구).
+ * - 정산 적용 전 미정산분은 최초 정산(INITIAL) 한 장으로 따로 묶는다.
  * - 미납금은 그 정산서에 남는다. 새 정산서로 넘기지 않는다.
  * - 중복 방지: 업체별 advisory lock + `(partner, 기간) WHERE status<>'VOID'` unique
  *   + 항목 `(accrual) WHERE released_at IS NULL` unique.
@@ -250,26 +265,79 @@ export class PartnerSettlementStatementsService {
   }
 
   /**
-   * 스케줄러: 지금 정책 기준 가장 최근 마감 기간의 정산서를 만든다.
-   * 이미 그 기간까지 정산서가 있거나 정산할 수수료가 없으면 null.
+   * 스케줄러: 마지막 유효 정산서 이후 마감된 기간을 오래된 순으로 하나씩 만든다.
+   * - 유효 정산서가 아직 없으면 정산 적용 시각(첫 정산 정책 생성) 직전 경계까지를 최초 정산으로 먼저 묶는다.
+   * - 수수료가 없는 기간·무효로 만든 기간은 건너뛴다. 한 기간이 실패하면 예외를 그대로 던져
+   *   뒤 기간을 만들지 않는다 — 다음 실행에서 같은 기간부터 다시 한다(순서 보장).
+   * - 이미 만든 정산서는 다시 계산하지 않는다.
    */
   async generateScheduled(
     partnerId: string,
     now = new Date(),
-  ): Promise<PartnerSettlementStatementEntity | null> {
+  ): Promise<PartnerSettlementStatementEntity[]> {
     const policy = await this.dataSource.transaction((manager) =>
       ensureCurrentSettlementPolicy(manager, partnerId),
     );
-    const period = latestClosedPeriod(policy, now);
-    if (!period) {
-      return null;
+    if (policy.cycle === PartnerSettlementCycle.MANUAL) {
+      return [];
     }
-    return this.generate(
-      partnerId,
-      { type: PartnerSettlementGenerationType.SCHEDULED, period },
-      { userId: null, ipAddress: null },
+
+    const system: Actor = { userId: null, ipAddress: null };
+    const created: PartnerSettlementStatementEntity[] = [];
+    const last = await this.statementRepository
+      .createQueryBuilder('statement')
+      .where('statement.partnerId = :partnerId', { partnerId })
+      .andWhere('statement.status <> :void', {
+        void: PartnerSettlementStatementStatus.VOID,
+      })
+      .orderBy('statement.periodEnd', 'DESC')
+      .getOne();
+
+    let floor: Date;
+    if (last) {
+      floor = last.periodEnd;
+    } else {
+      const anchor = await this.settlementStartedAt(partnerId);
+      floor = latestClosedPeriod(policy, anchor)?.end ?? anchor;
+      const initial = await this.generate(
+        partnerId,
+        { type: PartnerSettlementGenerationType.INITIAL, periodEnd: floor },
+        system,
+        now,
+      );
+      if (initial) {
+        created.push(initial);
+      }
+    }
+
+    // 수수료가 없는 빈 기간은 건너뛴다 — 가장 오래된 미귀속 수수료 직전 경계부터 본다
+    const oldestBillableAt = await this.oldestBillableAccruedAt(partnerId);
+    if (!oldestBillableAt) {
+      return created;
+    }
+    const emptyUntil = latestClosedPeriod(policy, oldestBillableAt)?.end;
+    if (emptyUntil && emptyUntil.getTime() > floor.getTime()) {
+      floor = emptyUntil;
+    }
+
+    const periods = closedPeriodsAfter(
+      policy,
+      floor,
       now,
+      PARTNER_SETTLEMENT_RECOVERY_MAX_PERIODS,
     );
+    for (const period of periods) {
+      const statement = await this.generate(
+        partnerId,
+        { type: PartnerSettlementGenerationType.SCHEDULED, period },
+        system,
+        now,
+      );
+      if (statement) {
+        created.push(statement);
+      }
+    }
+    return created;
   }
 
   async voidStatement(
@@ -475,7 +543,10 @@ export class PartnerSettlementStatementsService {
     now: Date,
   ): Promise<PartnerSettlementStatementEntity | null> {
     const isManual = request.type === PartnerSettlementGenerationType.MANUAL;
-    const periodEnd = isManual ? request.periodEnd : request.period.end;
+    const periodEnd =
+      request.type === PartnerSettlementGenerationType.SCHEDULED
+        ? request.period.end
+        : request.periodEnd;
 
     return this.dataSource.transaction(async (manager) => {
       // 같은 업체 정산서 만들기는 한 번에 하나 — 기간·이월 계산이 서로 엇갈리지 않게
@@ -499,7 +570,7 @@ export class PartnerSettlementStatementsService {
         }
         return null;
       }
-      // 무효로 만든 기간은 스케줄러가 다시 만들지 않는다 — 풀린 수수료는 다음 기간에 이월되고,
+      // 무효로 만든 기간은 자동으로 다시 만들지 않는다 — 풀린 수수료는 다음 기간에 이월되고,
       // 같은 기간을 다시 묶을지는 관리자가 수동 생성으로 정한다.
       if (!isManual) {
         const isVoidedPeriod = await manager
@@ -540,11 +611,11 @@ export class PartnerSettlementStatementsService {
         return null;
       }
 
-      // 기간 시작 — 수동: 마지막 유효 정산서 끝(처음이면 가장 오래된 미귀속 수수료).
+      // 기간 시작 — 수동·최초: 마지막 유효 정산서 끝(처음이면 가장 오래된 미귀속 수수료).
       // 스케줄러: 마감 기간 시작, 단 마지막 정산서 끝보다 앞서지 않게 (정책을 바꾼 직후 등).
       // 이 시작보다 앞선 미귀속 수수료는 이월로 들어간다.
       let periodStart: Date;
-      if (isManual) {
+      if (request.type !== PartnerSettlementGenerationType.SCHEDULED) {
         periodStart = new Date(
           last ? last.periodEnd : new Date(billable[0].accrued_at),
         );
@@ -583,6 +654,11 @@ export class PartnerSettlementStatementsService {
       const totalAmount = addAmount(currentAmount, carriedAmount);
       const isSettledOnCreate = BigInt(totalAmount) === 0n;
 
+      const { originalDueAt, dueAt } = settlementDueDates(
+        periodEnd,
+        policy.paymentDueDays,
+        now,
+      );
       const statementRepository = manager.getRepository(
         PartnerSettlementStatementEntity,
       );
@@ -594,7 +670,8 @@ export class PartnerSettlementStatementsService {
           policySnapshot: policySnapshot(policy),
           periodStart,
           periodEnd,
-          dueAt: settlementDueAt(periodEnd, policy.paymentDueDays),
+          dueAt,
+          originalDueAt,
           generationType: request.type,
           currentCount,
           currentAmount,
@@ -672,6 +749,36 @@ export class PartnerSettlementStatementsService {
       }
       return statement;
     });
+  }
+
+  /** 정산 적용 시각 — 업체의 첫 정산 정책이 생긴 때 (기존 업체는 이관 시각, 새 업체는 생성 시각) */
+  private async settlementStartedAt(partnerId: string): Promise<Date> {
+    const rows: Array<{ started_at: Date }> = await this.dataSource.query(
+      `SELECT MIN(created_at) AS started_at FROM partner_settlement_policies WHERE partner_id = $1`,
+      [partnerId],
+    );
+    return new Date(rows[0].started_at);
+  }
+
+  /** 유효한 정산서에 귀속되지 않은 확정 수수료 중 가장 이른 발생 시각 */
+  private async oldestBillableAccruedAt(
+    partnerId: string,
+  ): Promise<Date | null> {
+    const rows: Array<{ accrued_at: Date | null }> =
+      await this.dataSource.query(
+        `
+        SELECT MIN(a.accrued_at) AS accrued_at
+          FROM partner_fee_accruals a
+         WHERE a.partner_id = $1
+           AND a.status = $2
+           AND NOT EXISTS (
+             SELECT 1 FROM partner_settlement_statement_items i
+              WHERE i.accrual_id = a.id AND i.released_at IS NULL
+           )
+      `,
+        [partnerId, PartnerFeeAccrualStatus.ACCRUED],
+      );
+    return rows[0].accrued_at ? new Date(rows[0].accrued_at) : null;
   }
 
   private async markAccruals(

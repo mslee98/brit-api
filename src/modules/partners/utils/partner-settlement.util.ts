@@ -1,4 +1,4 @@
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { EntityManager } from 'typeorm';
 
 import { toKstDateString } from '../../../common/utils/kst-range.util';
@@ -73,4 +73,45 @@ export function usdtToKrw(assetAmount: string, exchangeRate: string): string {
  */
 export function normalizeTxHash(txHash: string): string {
   return txHash.trim().toLowerCase().replace(/^0x/, '');
+}
+
+/** 입금 등록 멱등성 비교 값 — 서버가 정규화한 필드만 넣는다 (증빙 파일은 별도 API) */
+export type SettlementDepositRequestFields = {
+  partnerId: string;
+  method: string;
+  krwAmount: string;
+  network: string | null;
+  txHash: string | null;
+  eventIndex: number | null;
+  assetAmount: string | null;
+  fromAddress: string | null;
+  toAddress: string | null;
+  exchangeRate: string | null;
+  depositorName: string | null;
+  bankTransactionId: string | null;
+  depositedAt: Date;
+  memo: string | null;
+  allocations: Array<{ statementId: string; krwAmount: string }>;
+};
+
+/**
+ * 같은 Idempotency-Key 재요청이 처음과 같은 내용인지 가리는 sha256.
+ * 키 순서·배분 순서와 관계없이 같은 내용이면 같은 값이다.
+ */
+export function hashSettlementDepositRequest(
+  fields: SettlementDepositRequestFields,
+): string {
+  const payload: Record<string, unknown> = {
+    ...fields,
+    depositedAt: fields.depositedAt.toISOString(),
+    allocations: [...fields.allocations]
+      .sort((a, b) => a.statementId.localeCompare(b.statementId))
+      .map((allocation) => [allocation.statementId, allocation.krwAmount]),
+  };
+  const canonical = JSON.stringify(
+    Object.keys(payload)
+      .sort()
+      .map((key) => [key, payload[key] ?? null]),
+  );
+  return createHash('sha256').update(canonical).digest('hex');
 }

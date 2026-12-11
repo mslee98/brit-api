@@ -77,7 +77,7 @@ Admin 준비: `POST .../assets`, `POST .../user-links`, 해제 `POST .../user-li
 |---|---|
 | `cycle` | `DAILY`(기본) · `WEEKLY`(`weekday` 1=월~7=일) · `MONTHLY`(`monthDay` 1~28) · `EVERY_N_DAYS`(`intervalDays` 2~90 + `anchorDate`) · `MANUAL`(자동 생성 없음) |
 | `cutoffHour` | 0~23, KST 기준 시간. 기간은 `[그날 cutoff, 다음 cutoff)` |
-| `paymentDueDays` | 0~60. `dueAt = periodEnd + N일` |
+| `paymentDueDays` | 0~60. `originalDueAt = periodEnd + N일`. 기간 끝에서 1시간 넘게 늦게 발행하면 `dueAt = max(originalDueAt, 발행 시각 + max(N,1)일)`(최소 유예 보장), 아니면 `dueAt = originalDueAt` |
 | `source` | `DEFAULT`(업체 생성 시 DAILY) · `MIGRATED`(수수료 정책에서 이관) · `ADMIN`(관리자 변경) |
 | `requiresReview` · `reviewNote` | 이관 때 CHARGE/REDEEM 정책끼리 정산 값이 달랐던 업체. 가장 최근 정책 값으로 만들고 표시만 한다(대시보드 `SETTLEMENT_POLICY_REVIEW`). 관리자가 정책을 바꾸면 새 행은 `false` |
 
@@ -85,8 +85,10 @@ Admin 준비: `POST .../assets`, `POST .../user-links`, 해제 `POST .../user-li
 
 **정산서** `partner_settlement_statements` + 항목 `partner_settlement_statement_items`
 
-- 스케줄러(5분 `@Interval`)가 MANUAL이 아닌 업체마다 방금 닫힌 기간 1개를 만든다. 관리자는 `periodEnd`를 주고 수동으로 만들 수 있다.
-- 대상: `accrued_at < periodEnd`, `status = ACCRUED`, 유효 항목이 없는 수수료. CHARGE·REDEEM을 한 정산서에 합친다. `periodStart` 이상은 **당기**, 그 전(늦게 완료된 거래, 무효로 풀린 항목)은 **이월**(`isCarriedOver`). 금액·건수를 `current*`·`carried*`로 나눠 저장한다. 0건이면 만들지 않는다.
+- 스케줄러(5분 `@Interval`)가 MANUAL이 아닌 업체마다 **마지막 유효 정산서 이후 마감된 기간을 오래된 순으로 하나씩** 만든다(누락 정산 복구, 업체당 한 번에 최대 31기간). 수수료가 없는 기간·무효로 만든 기간은 건너뛰고, 한 기간이 실패하면 그 업체는 거기서 멈췄다가 다음 실행에서 같은 기간부터 다시 한다. 스케줄러가 멈췄던 기간의 수수료는 이월이 아니라 제 기간 정산서로 들어간다. 관리자는 `periodEnd`를 주고 수동으로 만들 수 있다.
+- **최초 정산**(`generationType = INITIAL`): 유효 정산서가 아직 없는 업체는, 정산 적용 시각(업체의 첫 정산 정책 `created_at` — 기존 업체는 이관 시각, 새 업체는 생성 시각) 직전 기간 경계까지의 미정산 수수료를 한 장으로 따로 묶는다. 기간 시작은 가장 오래된 수수료, 전부 당기다. 그 뒤부터 정기 정산이다.
+- 이미 만든 정산서는 스케줄러가 다시 계산·수정하지 않는다.
+- 대상: `accrued_at < periodEnd`, `status = ACCRUED`, 유효 항목이 없는 수수료. CHARGE·REDEEM을 한 정산서에 합친다. `periodStart` 이상은 **당기**, 그 전(무효로 풀린 항목, 기간 마감 뒤 늦게 기록된 수수료)은 **이월**(`isCarriedOver`). 금액·건수를 `current*`·`carried*`로 나눠 저장한다. 0건이면 만들지 않는다.
 - 기존 정산서의 미납 잔액은 이월하지 않는다. 그 정산서에 남는다.
 - 기간: 스케줄은 `max(정책 기간 시작, 마지막 유효 정산서 periodEnd)`, 수동은 마지막 유효 정산서 `periodEnd`(없으면 가장 이른 대상 `accruedAt`).
 - 중복 방지: 업체 advisory lock + 수수료 행 `FOR UPDATE` + partial unique `(partner_id, period_start, period_end) WHERE status<>'VOID'`, `(accrual_id) WHERE released_at IS NULL`.
@@ -95,7 +97,7 @@ Admin 준비: `POST .../assets`, `POST .../user-links`, 해제 `POST .../user-li
 
 **입금** `partner_settlement_deposits` (+ `_files`, `_allocations`)
 
-- BRIT 법인 계좌·지갑으로 들어온 실제 입금을 관리자가 확인한 뒤 등록한다. 정산서와 별도 엔티티이고, 배분(allocation)으로 연결한다. `Idempotency-Key` 헤더 필수(같은 키 재요청은 같은 입금을 돌려준다).
+- BRIT 법인 계좌·지갑으로 들어온 실제 입금을 관리자가 확인한 뒤 등록한다. 정산서와 별도 엔티티이고, 배분(allocation)으로 연결한다. `Idempotency-Key` 헤더 필수. 같은 키 + 같은 내용 재요청은 같은 입금을 돌려주고, 내용이 다르거나(정규화한 수단별 필드·`depositedAt`·`memo`·`allocations`의 sha256 `request_hash`) 다른 업체면 409 `IDEMPOTENCY_KEY_CONFLICT`(Coin 조정 API와 같은 규칙). 증빙 파일은 별도 API라 비교하지 않는다. 같은 송금을 다른 키로 등록하는 건 TXID 중복 검증(`PARTNER_SETTLEMENT_DEPOSIT_DUPLICATE_TRANSFER`)이 따로 막는다.
 - `USDT`: `network`(`TRON_TRC20` · `ETHEREUM_ERC20` · `BSC_BEP20` · `POLYGON`), `txHash`, `eventIndex`(기본 0), `assetAmount`(소수 6자리), `fromAddress`, `toAddress`, `exchangeRate`, `depositedAt`. `krwAmount = FLOOR(assetAmount × exchangeRate)`를 서버가 계산한다(보낸 값이 다르면 거부). 세 값을 따로 보존한다. `txHash`는 소문자·`0x` 없는 형태로 저장한다(EVM 표기 `0x…`와 같은 거래). 같은 `(network, lower(txHash), eventIndex)`는 취소되지 않은 입금에 한 번만 — `PARTNER_SETTLEMENT_DEPOSIT_DUPLICATE_TRANSFER`.
 - `BANK_TRANSFER`: `depositorName`, `krwAmount`, `depositedAt`, 선택 `bankTransactionId`(업체별 중복 금지).
 - MVP는 수동 확인(`source = MANUAL`): 관리자가 탐색기·은행 내역에서 성공 여부, 토큰, 수신 주소, 금액을 확인한다. `BANK_API`·`CHAIN_API`, `externalReference`는 연동용 자리만 있다.
@@ -418,7 +420,7 @@ API Secret·Webhook Secret·Operations 서명 키를 회전해도 이전 키를 
 | PARTNER_SETTLEMENT_DEPOSIT_INVALID | 수단별 필드 누락·환산 불일치·미래 시각 (400) |
 | PARTNER_SETTLEMENT_DEPOSIT_DUPLICATE_TRANSFER | 같은 체인 이벤트·은행 거래 재등록 (409) |
 | PARTNER_SETTLEMENT_IDEMPOTENCY_KEY_REQUIRED | `Idempotency-Key` 없음 (400) |
-| PARTNER_SETTLEMENT_IDEMPOTENCY_CONFLICT | 같은 키를 다른 업체에 사용 (409) |
+| IDEMPOTENCY_KEY_CONFLICT | 같은 `Idempotency-Key`로 다른 내용의 입금 요청, 또는 다른 업체에 사용 (409) |
 | PARTNER_SETTLEMENT_ALLOCATION_EXCEEDS_DEPOSIT | 배분 합이 입금 잔액 초과 (400) |
 | PARTNER_SETTLEMENT_ALLOCATION_EXCEEDS_STATEMENT | 배분이 정산서 잔액 초과 (400) |
 | PARTNER_SETTLEMENT_ALLOCATION_NOT_FOUND | 배분 없음 (404) |

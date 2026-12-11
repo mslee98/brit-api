@@ -1,5 +1,6 @@
 import {
   buildSettlementNumber,
+  hashSettlementDepositRequest,
   normalizeTxHash,
   usdtToKrw,
 } from './partner-settlement.util';
@@ -26,5 +27,53 @@ describe('normalizeTxHash', () => {
     const hash = 'AB'.repeat(32);
     expect(normalizeTxHash(`0x${hash}`)).toBe('ab'.repeat(32));
     expect(normalizeTxHash(hash)).toBe('ab'.repeat(32));
+  });
+});
+
+describe('hashSettlementDepositRequest', () => {
+  const base = {
+    partnerId: 'p-1',
+    method: 'USDT',
+    krwAmount: '140000',
+    network: 'TRON_TRC20',
+    txHash: 'ab'.repeat(32),
+    eventIndex: 0,
+    assetAmount: '100',
+    fromAddress: 'TFrom',
+    toAddress: 'TTo',
+    exchangeRate: '1400',
+    depositorName: null,
+    bankTransactionId: null,
+    depositedAt: new Date('2026-12-10T03:00:00.000Z'),
+    memo: null,
+    allocations: [
+      { statementId: 'b', krwAmount: '40000' },
+      { statementId: 'a', krwAmount: '100000' },
+    ],
+  };
+
+  it('배분 순서가 달라도 같은 내용이면 같은 값', () => {
+    expect(
+      hashSettlementDepositRequest({
+        ...base,
+        allocations: [...base.allocations].reverse(),
+      }),
+    ).toBe(hashSettlementDepositRequest(base));
+  });
+
+  it('금액·TXID·배분이 다르면 다른 값', () => {
+    const hash = hashSettlementDepositRequest(base);
+    expect(
+      hashSettlementDepositRequest({ ...base, krwAmount: '150000' }),
+    ).not.toBe(hash);
+    expect(
+      hashSettlementDepositRequest({ ...base, txHash: 'cd'.repeat(32) }),
+    ).not.toBe(hash);
+    expect(
+      hashSettlementDepositRequest({
+        ...base,
+        allocations: base.allocations.slice(1),
+      }),
+    ).not.toBe(hash);
   });
 });

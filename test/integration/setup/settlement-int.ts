@@ -16,7 +16,10 @@ import { PartnerSettlementStatementEntity } from '../../../src/modules/partners/
 import { PartnerEntity } from '../../../src/modules/partners/infrastructure/entities/partner.entity';
 import { PartnerSettlementDepositsService } from '../../../src/modules/partners/partner-settlement-deposits.service';
 import { PartnerSettlementEvidenceStorage } from '../../../src/modules/partners/partner-settlement-evidence.storage';
-import { PartnerSettlementPoliciesService } from '../../../src/modules/partners/partner-settlement-policies.service';
+import {
+  ensureCurrentSettlementPolicy,
+  PartnerSettlementPoliciesService,
+} from '../../../src/modules/partners/partner-settlement-policies.service';
 import { PartnerSettlementStatementsService } from '../../../src/modules/partners/partner-settlement-statements.service';
 import { UserEntity } from '../../../src/modules/users/infrastructure/entities/user.entity';
 import {
@@ -136,4 +139,22 @@ export async function accrualStatuses(
     rows.map((row) => [row.partner_exchange_id, row.status]),
   );
   return exchangeIds.map((id) => byId.get(id) ?? 'MISSING');
+}
+
+/**
+ * 정산 적용 시각(첫 정산 정책 생성 시각)을 정한다. 스케줄러는 이 시각 직전 경계까지를 최초 정산으로 묶으므로,
+ * 시드 수수료보다 앞서 두면 최초 정산 없이 정기 정산만 만든다.
+ */
+export async function startSettlementAt(
+  ds: DataSource,
+  partnerId: string,
+  at: string,
+): Promise<void> {
+  await ds.transaction((manager) =>
+    ensureCurrentSettlementPolicy(manager, partnerId),
+  );
+  await ds.query(
+    `UPDATE partner_settlement_policies SET created_at = $2 WHERE partner_id = $1`,
+    [partnerId, at],
+  );
 }

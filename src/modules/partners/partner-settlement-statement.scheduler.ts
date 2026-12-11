@@ -9,8 +9,8 @@ import { PartnerSettlementStatementsService } from './partner-settlement-stateme
 
 /**
  * AD-7 B: 정산 주기에 도달한 업체의 정산서를 만든다.
- * 업체마다 가장 최근 마감 기간 하나만 본다 — 놓친 기간의 수수료는 다음 정산서에 이월되므로
- * 서버가 멈췄다 돌아와도 누락이 없다. 중복은 서비스의 lock·unique가 막는다.
+ * 서버가 멈췄던 동안의 기간은 이월로 넘기지 않고 오래된 기간부터 순서대로 만든다
+ * (`generateScheduled`). 중복은 서비스의 lock·unique가 막는다.
  * 종료된 업체도 받을 돈이 남을 수 있어 상태와 관계없이 본다.
  */
 @Injectable()
@@ -40,13 +40,13 @@ export class PartnerSettlementStatementScheduler {
       const now = new Date();
       for (const partner of partners) {
         try {
-          const statement = await this.statementsService.generateScheduled(
+          const statements = await this.statementsService.generateScheduled(
             partner.id,
             now,
           );
-          if (statement) {
+          for (const statement of statements) {
             this.logger.log(
-              `settlement statement created partner=${partner.id} statement=${statement.statementNumber} total=${statement.totalAmount}`,
+              `settlement statement created partner=${partner.id} statement=${statement.statementNumber} type=${statement.generationType} total=${statement.totalAmount}`,
             );
           }
         } catch (error) {

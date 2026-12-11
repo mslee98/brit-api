@@ -737,8 +737,8 @@ export class PartnerDomainException {
 
   static settlementIdempotencyConflict(): ConflictException {
     return new ConflictException({
-      code: 'PARTNER_SETTLEMENT_IDEMPOTENCY_CONFLICT',
-      message: '같은 Idempotency-Key로 다른 업체 입금이 이미 등록됐어요.',
+      code: 'IDEMPOTENCY_KEY_CONFLICT',
+      message: '동일한 Idempotency-Key로 다른 내용의 요청이 이미 있어요.',
     });
   }
 

@@ -78,7 +78,12 @@ export class PartnerSettlementStatementResponseDto {
   policySnapshot!: Record<string, unknown>;
   @ApiProperty() periodStart!: string;
   @ApiProperty({ description: '제외 경계' }) periodEnd!: string;
-  @ApiProperty() dueAt!: string;
+  @ApiProperty({
+    description: '실제 입금 기한 (늦게 발행하면 원래 기한보다 뒤)',
+  })
+  dueAt!: string;
+  @ApiProperty({ description: '원래 입금 기한 = 기간 끝 + 입금 기한 일수' })
+  originalDueAt!: string;
   @ApiProperty({ enum: PartnerSettlementGenerationType })
   generationType!: PartnerSettlementGenerationType;
   @ApiProperty({ description: '당기 건수' }) currentCount!: number;
@@ -117,6 +122,7 @@ export class PartnerSettlementStatementResponseDto {
     dto.periodStart = entity.periodStart.toISOString();
     dto.periodEnd = entity.periodEnd.toISOString();
     dto.dueAt = entity.dueAt.toISOString();
+    dto.originalDueAt = entity.originalDueAt.toISOString();
     dto.generationType = entity.generationType;
     dto.currentCount = entity.currentCount;
     dto.currentAmount = entity.currentAmount;

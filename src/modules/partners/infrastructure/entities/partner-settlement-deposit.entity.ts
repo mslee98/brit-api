@@ -132,6 +132,10 @@ export class PartnerSettlementDepositEntity {
   @Column({ type: 'varchar', length: 100, name: 'idempotency_key' })
   idempotencyKey!: string;
 
+  /** 같은 키 재요청 내용 비교용 sha256 — 도입 전 행은 null */
+  @Column({ type: 'varchar', length: 64, name: 'request_hash', nullable: true })
+  requestHash!: string | null;
+
   @Column({ type: 'uuid', name: 'recorded_by_user_id' })
   recordedByUserId!: string;
 

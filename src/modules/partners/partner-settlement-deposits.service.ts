@@ -57,6 +57,7 @@ import { PartnerSettlementStatementsService } from './partner-settlement-stateme
 import {
   buildSettlementNumber,
   normalizeTxHash,
+  hashSettlementDepositRequest,
   recordSettlementEvent,
   usdtToKrw,
 } from './utils/partner-settlement.util';
@@ -231,7 +232,8 @@ export class PartnerSettlementDepositsService {
   }
 
   /**
-   * 입금 등록 (+ 선택 배분). 같은 Idempotency-Key 재요청은 처음 결과를 돌려준다.
+   * 입금 등록 (+ 선택 배분). 같은 Idempotency-Key·같은 내용 재요청은 처음 결과를 돌려주고,
+   * 내용이 다르면 `IDEMPOTENCY_KEY_CONFLICT`(409)로 거절한다 (Coin 조정 API와 같은 규칙).
    * 같은 체인 Transfer(네트워크·TXID·이벤트)나 은행 거래번호는 두 번 등록되지 않는다.
    */
   async record(
@@ -247,13 +249,23 @@ export class PartnerSettlementDepositsService {
     }
     await this.requirePartner(partnerId);
 
-    const replay = await this.findByIdempotencyKey(partnerId, key);
+    const fields = this.validateDepositFields(dto);
+    const depositedAt = new Date(dto.depositedAt);
+    const memo = dto.memo?.trim() || null;
+    const requestHash = hashSettlementDepositRequest({
+      partnerId,
+      method: dto.method,
+      ...fields,
+      depositedAt,
+      memo,
+      allocations: dto.allocations ?? [],
+    });
+
+    const replay = await this.findByIdempotencyKey(partnerId, key, requestHash);
     if (replay) {
       return replay;
     }
 
-    const fields = this.validateDepositFields(dto);
-    const depositedAt = new Date(dto.depositedAt);
     if (
       depositedAt.getTime() >
       now.getTime() + SETTLEMENT_DEPOSIT_FUTURE_TOLERANCE_MS
@@ -277,11 +289,12 @@ export class PartnerSettlementDepositsService {
             externalReference: null,
             ...fields,
             depositedAt,
-            memo: dto.memo?.trim() || null,
+            memo,
             status: PartnerSettlementDepositStatus.CONFIRMED,
             allocatedKrwAmount: '0',
             refundedKrwAmount: '0',
             idempotencyKey: key,
+            requestHash,
             recordedByUserId: actor.userId,
             canceledAt: null,
             canceledByUserId: null,
@@ -328,7 +341,11 @@ export class PartnerSettlementDepositsService {
       const constraint = uniqueViolationConstraint(error);
       if (constraint === IDEMPOTENCY_CONSTRAINT) {
         // 같은 키가 동시에 들어와 다른 쪽이 먼저 저장했다
-        const winner = await this.findByIdempotencyKey(partnerId, key);
+        const winner = await this.findByIdempotencyKey(
+          partnerId,
+          key,
+          requestHash,
+        );
         if (winner) {
           return winner;
         }
@@ -901,6 +918,7 @@ export class PartnerSettlementDepositsService {
   private async findByIdempotencyKey(
     partnerId: string,
     key: string,
+    requestHash: string,
   ): Promise<PartnerSettlementDepositDetailResponseDto | null> {
     const existing = await this.depositRepository.findOne({
       where: { idempotencyKey: key },
@@ -908,7 +926,10 @@ export class PartnerSettlementDepositsService {
     if (!existing) {
       return null;
     }
-    if (existing.partnerId !== partnerId) {
+    // 도입 전 행(requestHash null)은 업체만 맞으면 예전처럼 돌려준다
+    const isSameRequest =
+      existing.requestHash === null || existing.requestHash === requestHash;
+    if (existing.partnerId !== partnerId || !isSameRequest) {
       throw PartnerDomainException.settlementIdempotencyConflict();
     }
     return this.getDetail(partnerId, existing.id);
