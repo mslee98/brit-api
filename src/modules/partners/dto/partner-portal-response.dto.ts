@@ -93,8 +93,19 @@ export class PartnerPortalDashboardResponseDto {
   @ApiProperty({ description: '누적(ACCRUED+SETTLED) 수수료 합' })
   cumulativeFeeAmount!: string;
 
-  @ApiProperty({ description: '미정산(ACCRUED) 수수료 합' })
+  @ApiProperty({
+    description:
+      '미정산(ACCRUED) 수수료 합 — 일부 입금된 정산서의 입금분도 포함한다. 받을 돈은 unbilledFeeAmount + statementDueAmount',
+  })
   accruedFeeAmount!: string;
+
+  @ApiProperty({ description: '정산서에 아직 담기지 않은 수수료 합' })
+  unbilledFeeAmount!: string;
+
+  @ApiProperty({
+    description: '발행된 정산서(VOID 제외)의 미납 합 (정산금 - 입금)',
+  })
+  statementDueAmount!: string;
 
   @ApiProperty({ description: '오늘 완료된 CHARGE 건수' })
   todayChargeCount!: number;
@@ -114,8 +125,24 @@ export class PartnerPortalDashboardResponseDto {
   })
   activeFeePolicyId!: string | null;
 
-  @ApiPropertyOptional({ nullable: true })
+  @ApiPropertyOptional({
+    nullable: true,
+    description:
+      '전체 대상 정책 우선으로 고른 대표 요율. 대상별 요율은 charge/redeemFeeRateBps',
+  })
   activeFeeRateBps!: number | null;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    description: '지금 충전에 적용되는 요율(bps) — 실행과 같은 정책 선택',
+  })
+  chargeFeeRateBps!: number | null;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    description: '지금 환전에 적용되는 요율(bps) — 실행과 같은 정책 선택',
+  })
+  redeemFeeRateBps!: number | null;
 
   @ApiProperty({ type: PartnerDashboardSetupDto })
   setup!: PartnerDashboardSetupDto;

@@ -9,7 +9,9 @@ import {
 import { PartnerExchangeStatus } from './domain/enums/partner-exchange-status.enum';
 import { PartnerExchangeType } from './domain/enums/partner-exchange-type.enum';
 import { PartnerFeeAccrualStatus } from './domain/enums/partner-fee-accrual-status.enum';
+import { PartnerFeeTarget } from './domain/enums/partner-fee-target.enum';
 import { PartnerMemberRole } from './domain/enums/partner-member-role.enum';
+import { PartnerSettlementStatementStatus } from './domain/enums/partner-settlement-statement-status.enum';
 import {
   PartnerDashboardSetupDto,
   PartnerExchangeResponseDto,
@@ -70,6 +72,9 @@ export class PartnerPortalService {
       todayCharge,
       todayRedeem,
       activePolicy,
+      chargePolicy,
+      redeemPolicy,
+      receivable,
       activeAssetCount,
       wallet,
     ] = await Promise.all([
@@ -103,6 +108,16 @@ export class PartnerPortalService {
         end,
       ),
       this.findActiveFeePolicy(partnerId),
+      // 실제 충전·환전 실행과 같은 규칙(대상 정책 → 전체 정책)으로 고른다
+      this.partnerFeePoliciesService.findApplicableActivePolicy(
+        partnerId,
+        PartnerFeeTarget.CHARGE,
+      ),
+      this.partnerFeePoliciesService.findApplicableActivePolicy(
+        partnerId,
+        PartnerFeeTarget.REDEEM,
+      ),
+      this.sumReceivable(partnerId),
       this.assetRepository.count({
         where: { partnerId, isActive: true },
       }),
@@ -135,6 +150,10 @@ export class PartnerPortalService {
     dto.todayRedeemAmount = todayRedeem.amount;
     dto.activeFeePolicyId = activePolicy?.id ?? null;
     dto.activeFeeRateBps = activePolicy?.feeRateBps ?? null;
+    dto.chargeFeeRateBps = chargePolicy?.feeRateBps ?? null;
+    dto.redeemFeeRateBps = redeemPolicy?.feeRateBps ?? null;
+    dto.unbilledFeeAmount = receivable.unbilled;
+    dto.statementDueAmount = receivable.statementDue;
     dto.setup = setup;
     return dto;
   }
@@ -292,6 +311,35 @@ export class PartnerPortalService {
     partnerId: string,
   ): Promise<PartnerFeePolicyEntity | null> {
     return this.partnerFeePoliciesService.findApplicableActivePolicy(partnerId);
+  }
+
+  /** 받을 돈 — 정산서에 아직 안 담긴 수수료와 정산서 미납(VOID 제외). 어드민 「받을 돈」과 같은 기준 */
+  private async sumReceivable(
+    partnerId: string,
+  ): Promise<{ unbilled: string; statementDue: string }> {
+    const [row] = await this.dataSource.query<
+      { unbilled: string; statement_due: string }[]
+    >(
+      `
+      SELECT
+        (SELECT COALESCE(SUM(a.total_fee_amount), 0)
+           FROM partner_fee_accruals a
+          WHERE a.partner_id = $1 AND a.status = $2
+            AND NOT EXISTS (
+              SELECT 1 FROM partner_settlement_statement_items i
+               WHERE i.accrual_id = a.id AND i.released_at IS NULL
+            ))::text AS unbilled,
+        (SELECT COALESCE(SUM(s.total_amount - s.paid_amount), 0)
+           FROM partner_settlement_statements s
+          WHERE s.partner_id = $1 AND s.status <> $3)::text AS statement_due
+      `,
+      [
+        partnerId,
+        PartnerFeeAccrualStatus.ACCRUED,
+        PartnerSettlementStatementStatus.VOID,
+      ],
+    );
+    return { unbilled: row.unbilled, statementDue: row.statement_due };
   }
 
   private async sumFees(
